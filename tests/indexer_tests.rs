@@ -1,0 +1,286 @@
+//! Incremental indexing logic, tested with a fake embedder (no ONNX models needed).
+
+use embedding_gemma_2::indexer::{
+    collapse_fingerprints, scan_dir, sync_sources, EmbedError, Embedded, IndexStore, SourceFile, SourceKind,
+    META_CONTENT_HASH, META_FILE_PATH,
+};
+use embedding_gemma_2::{Document, VectorStore};
+use std::collections::HashMap;
+use std::fs;
+use std::path::Path;
+
+/// One document per line of the file, so changing line count changes the document count.
+fn fake_embed(file: &SourceFile) -> anyhow::Result<Embedded> {
+    let text = fs::read_to_string(&file.path).unwrap_or_default();
+    Ok(Embedded::Docs(
+        text.lines()
+            .enumerate()
+            .map(|(i, line)| Document {
+                id: format!("{}:{i}", file.path.display()),
+                title: None,
+                content: line.to_string(),
+                embedding: vec![1.0, i as f32],
+                metadata: HashMap::new(),
+            })
+            .collect(),
+    ))
+}
+
+fn sync(store: &mut VectorStore, dir: &Path) -> (embedding_gemma_2::indexer::SyncReport, Vec<String>) {
+    let (root, files) = scan_dir(dir, 1_000_000).unwrap();
+    let mut embedded = Vec::new();
+    let report = sync_sources(
+        store,
+        &root,
+        &files,
+        |f| {
+            embedded.push(f.path.file_name().unwrap().to_string_lossy().into_owned());
+            Ok(fake_embed(f)?)
+        },
+        |_, _| {},
+    )
+    .unwrap();
+    (report, embedded)
+}
+
+fn contents(store: &VectorStore) -> Vec<String> {
+    let mut v: Vec<String> = store.documents.iter().map(|d| d.content.clone()).collect();
+    v.sort();
+    v
+}
+
+#[test]
+fn test_incremental_sync_lifecycle() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    fs::write(dir.join("a.md"), "a1\na2\na3").unwrap();
+    fs::write(dir.join("b.txt"), "b1").unwrap();
+    let mut store = VectorStore::new(2);
+
+    // First run embeds everything.
+    let (r, embedded) = sync(&mut store, dir);
+    assert_eq!((r.added, r.updated, r.unchanged, r.removed), (2, 0, 0, 0));
+    assert_eq!(embedded, vec!["a.md", "b.txt"]);
+    assert_eq!(store.len(), 4);
+    for d in &store.documents {
+        assert!(Path::new(&d.metadata[META_FILE_PATH]).is_absolute());
+        assert_eq!(d.metadata[META_CONTENT_HASH].len(), 64);
+    }
+
+    // Nothing changed: nothing embedded.
+    let (r, embedded) = sync(&mut store, dir);
+    assert_eq!((r.added, r.updated, r.unchanged, r.removed), (0, 0, 2, 0));
+    assert!(embedded.is_empty());
+
+    // Shrink a.md (stale chunks must go), delete b.txt, add c.md.
+    fs::write(dir.join("a.md"), "a1-new").unwrap();
+    fs::remove_file(dir.join("b.txt")).unwrap();
+    fs::write(dir.join("c.md"), "c1").unwrap();
+    let (r, embedded) = sync(&mut store, dir);
+    assert_eq!((r.added, r.updated, r.unchanged, r.removed), (1, 1, 0, 1));
+    assert_eq!(embedded, vec!["a.md", "c.md"]);
+    assert_eq!(contents(&store), vec!["a1-new", "c1"]);
+}
+
+#[test]
+fn test_json_roundtrip_keeps_fingerprints() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("notes");
+    fs::create_dir(&dir).unwrap();
+    fs::write(dir.join("a.md"), "hello").unwrap();
+    let json = tmp.path().join("store.json");
+
+    let mut store = VectorStore::new(2);
+    sync(&mut store, &dir);
+    store.save_to_file(&json).unwrap();
+
+    let mut reloaded = VectorStore::load_from_file(&json).unwrap();
+    let (r, embedded) = sync(&mut reloaded, &dir);
+    assert_eq!(r.unchanged, 1);
+    assert!(embedded.is_empty());
+}
+
+#[test]
+fn test_sources_outside_root_are_kept() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (d1, d2) = (tmp.path().join("one"), tmp.path().join("two"));
+    fs::create_dir(&d1).unwrap();
+    fs::create_dir(&d2).unwrap();
+    fs::write(d1.join("x.md"), "x").unwrap();
+    fs::write(d2.join("y.md"), "y").unwrap();
+
+    let mut store = VectorStore::new(2);
+    sync(&mut store, &d1);
+    sync(&mut store, &d2);
+    assert_eq!(contents(&store), vec!["x", "y"]);
+
+    // Re-syncing one directory does not remove the other's documents.
+    let (r, _) = sync(&mut store, &d1);
+    assert_eq!(r.removed, 0);
+    assert_eq!(contents(&store), vec!["x", "y"]);
+}
+
+#[test]
+fn test_prefix_sibling_dir_not_treated_as_inside_root() {
+    // "/tmp/notes2/z.md" must not count as under root "/tmp/notes".
+    let tmp = tempfile::tempdir().unwrap();
+    let (d1, d2) = (tmp.path().join("notes"), tmp.path().join("notes2"));
+    fs::create_dir(&d1).unwrap();
+    fs::create_dir(&d2).unwrap();
+    fs::write(d2.join("z.md"), "z").unwrap();
+
+    let mut store = VectorStore::new(2);
+    sync(&mut store, &d2);
+    let (r, _) = sync(&mut store, &d1);
+    assert_eq!(r.removed, 0);
+    assert_eq!(contents(&store), vec!["z"]);
+}
+
+#[test]
+fn test_skip_keeps_and_failure_removes() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    fs::write(dir.join("keep.md"), "k1").unwrap();
+    fs::write(dir.join("bad.md"), "b1").unwrap();
+    let mut store = VectorStore::new(2);
+    sync(&mut store, dir);
+
+    fs::write(dir.join("keep.md"), "k2").unwrap();
+    fs::write(dir.join("bad.md"), "b2").unwrap();
+    let (root, files) = scan_dir(dir, 1_000_000).unwrap();
+    let report = sync_sources(
+        &mut store,
+        &root,
+        &files,
+        |f| {
+            if f.path.ends_with("keep.md") {
+                Ok(Embedded::Skip("encoder not loaded".into()))
+            } else {
+                Err(anyhow::anyhow!("corrupt").into())
+            }
+        },
+        |_, _| {},
+    )
+    .unwrap();
+    assert_eq!(report.skipped.len(), 1);
+    assert_eq!(report.failed.len(), 1);
+    // Skipped file keeps its old document; failed file's stale document is gone.
+    assert_eq!(contents(&store), vec!["k1"]);
+
+    // Skipped file is still considered changed next time, so it gets retried.
+    let (r, embedded) = sync(&mut store, dir);
+    assert_eq!(embedded, vec!["bad.md", "keep.md"]);
+    assert_eq!((r.added, r.updated), (1, 1));
+}
+
+#[test]
+fn test_fatal_error_aborts_and_keeps_documents() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    fs::write(dir.join("a.md"), "a1").unwrap();
+    fs::write(dir.join("b.md"), "b1").unwrap();
+    let mut store = VectorStore::new(2);
+    sync(&mut store, dir);
+
+    fs::write(dir.join("a.md"), "a2").unwrap();
+    fs::write(dir.join("b.md"), "b2").unwrap();
+    let (root, files) = scan_dir(dir, 1_000_000).unwrap();
+    let mut calls = 0;
+    let result = sync_sources(
+        &mut store,
+        &root,
+        &files,
+        |_| {
+            calls += 1;
+            Err(EmbedError::Fatal(anyhow::anyhow!("model missing")))
+        },
+        |_, _| {},
+    );
+    assert!(result.is_err());
+    assert_eq!(calls, 1);
+    assert_eq!(contents(&store), vec!["a1", "b1"]);
+}
+
+#[test]
+fn test_legacy_documents_are_reembedded() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    fs::write(dir.join("a.md"), "new").unwrap();
+    let key = dir.canonicalize().unwrap().join("a.md").display().to_string();
+
+    let mut store = VectorStore::new(2);
+    store
+        .add(Document {
+            id: format!("{key}:0"),
+            title: None,
+            content: "old".into(),
+            embedding: vec![0.0, 1.0],
+            metadata: HashMap::from([(META_FILE_PATH.to_string(), key.clone())]),
+        })
+        .unwrap();
+    assert_eq!(store.source_fingerprints().unwrap()[&key], None);
+
+    let (r, _) = sync(&mut store, dir);
+    assert_eq!(r.updated, 1);
+    assert_eq!(contents(&store), vec!["new"]);
+}
+
+#[test]
+fn test_replace_source_rejects_bad_dimension_without_mutating() {
+    let mut store = VectorStore::new(2);
+    let doc = |id: &str, dim: usize| Document {
+        id: id.into(),
+        title: None,
+        content: id.into(),
+        embedding: vec![1.0; dim],
+        metadata: HashMap::from([(META_FILE_PATH.to_string(), "/s".to_string())]),
+    };
+    store.replace_source("/s", vec![doc("ok", 2)]).unwrap();
+    assert!(store.replace_source("/s", vec![doc("bad", 3)]).is_err());
+    assert_eq!(contents(&store), vec!["ok"]);
+}
+
+#[test]
+fn test_scan_dir_filters() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    fs::write(dir.join("note.md"), "x").unwrap();
+    fs::write(dir.join("big.txt"), "x".repeat(100)).unwrap();
+    fs::write(dir.join("photo.JPG"), b"").unwrap();
+    fs::write(dir.join("memo.m4a"), b"").unwrap();
+    fs::write(dir.join("ignore.bin"), b"").unwrap();
+    fs::create_dir(dir.join(".obsidian")).unwrap();
+    fs::write(dir.join(".obsidian/config.json"), "{}").unwrap();
+
+    let (root, files) = scan_dir(dir, 10).unwrap();
+    assert!(root.is_absolute());
+    let got: Vec<(String, SourceKind)> = files
+        .iter()
+        .map(|f| (f.path.file_name().unwrap().to_string_lossy().into_owned(), f.kind))
+        .collect();
+    assert_eq!(
+        got,
+        vec![
+            ("memo.m4a".to_string(), SourceKind::Audio),
+            ("note.md".to_string(), SourceKind::Text),
+            ("photo.JPG".to_string(), SourceKind::Image),
+        ]
+    );
+}
+
+#[test]
+fn test_collapse_fingerprints() {
+    let fps = collapse_fingerprints(vec![
+        ("/a", Some("h1")),
+        ("/a", Some("h1")),
+        ("/b", Some("h1")),
+        ("/b", Some("h2")),
+        ("/c", Some("h1")),
+        ("/c", None),
+        ("/d", Some("")),
+    ]);
+    assert_eq!(fps["/a"], Some("h1".to_string()));
+    assert_eq!(fps["/b"], None);
+    assert_eq!(fps["/c"], None);
+    assert_eq!(fps["/d"], None);
+}
