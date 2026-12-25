@@ -16,7 +16,7 @@
   * 共享同一個 768 維幾何對齊的語意特徵空間。
 * **極致輕量與速度**：
   * 採用 Google DeepMind EmbeddingGemma 2 的 4-bit 量化模型（語言主幹約 166MB、視覺約 104MB、音訊約 180MB）。
-  * 在 CPU 上文字推論僅需 **~19ms**，吞吐量高達 **52+ QPS**；音訊推論僅需 **~78ms**。
+  * 在 Apple Silicon CPU 上文字推論約 **~19ms**（**52+ QPS**）、音訊推論約 **~78ms**；Intel NUC 11 的數據見下方效能表。
 * **Matryoshka 彈性維度 (MRL)**：
   * 原生支援 768 維向量向下截斷至 512、256 或 128 維，並自動執行 L2 重新正規化，大幅節省向量儲存空間與計算開銷。
 * **完整的任務前綴引導 (Task Steering)**：
@@ -368,7 +368,7 @@ curl -s -H "$H" -X POST http://127.0.0.1:8787/v1/index
 - **一定要 token**：即使只聽本機，瀏覽器裡任何網頁都能對 `localhost` 發請求，所以 `/v1/*` 都要 `Authorization: Bearer <token>`（比對採固定時間）。
 - **檢查 Host header**：`/v1/*` 必須是 `localhost`、`127.0.0.1`、`[::1]`，或 `--allowed-host` 明確加入的名稱，擋掉 DNS rebinding 攻擊；`GET /health` 豁免 `Host` 檢查（方便 K8s kubelet Pod IP 探針），且若推論 worker 退出會回 `503`。
 - 不送 CORS header，瀏覽器跨網域讀不到回應。
-- 限制同時最大 TCP 連線數（預設 `128`，超限立即丟棄）與有界 worker 佇列（預設 `16`，滿載回 `503`），並監聽 `SIGINT` / `SIGTERM` 執行優雅關閉（預設寬限 `10s`）。
+- 限制同時最大 TCP 連線數（預設 `128`，超限立即丟棄）與有界 worker 佇列（預設 `16`，滿載回 `503`），並監聽 `SIGINT` / `SIGTERM` 執行優雅關閉（預設寬限 `10s`；閒置 keep-alive 連線立即關閉，Full 模式下執行中的大資料夾 `/v1/index` 仍會等當前任務結束，可能超過 K8s 預設 30s 寬限，`--embed-only` 不受影響）。
 - 請求依序處理（模型一次處理一個請求）。
 
 ### 4.4 Docker
@@ -440,10 +440,19 @@ cargo run --release -- benchmark --iterations 20
 
 跨平台 CPU 實測結果：
 
-| 硬體平台 | Text 單筆延遲 | Text 吞吐量 | Audio 延遲 | Peak RSS（text-only） |
-|---|---:|---:|---:|---:|
-| **Apple Silicon M 系列**（Release） | **19.06 ms** | **52.45 QPS** | **~78 ms** | — |
-| **Intel NUC 11 `i7-1165G7`**（4C/8T，AVX-512 VNNI） | **45.3 ms** | **~22 QPS** | — | **~428 MB** |
+| 硬體平台 | CPU 限制 | `EGM_INTRA_THREADS` | 26 tok (p50) | 158 tok (p50) | 808 tok (p50) | Peak RSS（embed-only，最長 808 tok） |
+|---|---|---:|---:|---:|---:|---:|
+| **Apple Silicon M 系列**（Release） | 不限 | 預設 | **19.06 ms**（52.45 QPS；測試文字長度未記錄，不宜直接對照） | — | — | —（Audio ~78 ms） |
+| **Intel NUC 11 `i7-1165G7`**（4C/8T） | 1 核 | `1` | **91 ms** | 428 ms | 2,781 ms | **~490 MB** |
+| **Intel NUC 11 `i7-1165G7`**（4C/8T） | 1 核 | `2` | 98 ms | 486 ms | 3,108 ms | ~490 MB |
+| **Intel NUC 11 `i7-1165G7`**（4C/8T） | 1 核 | 未設定 | 107 ms | 686 ms | 4,842 ms | ~490 MB |
+| **Intel NUC 11 `i7-1165G7`**（4C/8T） | **2 核** | **`2`** | **50 ms**（~20 QPS） | **239 ms** | **1,562 ms** | **~490 MB** |
+| **Intel NUC 11 `i7-1165G7`**（4C/8T） | 不限 | `4` | 36 ms | 167 ms | 1,009 ms | ~490 MB |
+| **Intel NUC 11 `i7-1165G7`**（4C/8T） | 不限 | `8` | 30 ms | 144 ms | 881 ms | ~490 MB |
+
+> **記憶體**：輸入接近 1,024 tok 上限時，容器內實測 Peak RSS 約 **620 MiB**，Memory limit 建議 `1Gi`。
+>
+> **容器限核建議**：`EGM_INTRA_THREADS` 須與容器 CPU limit 核心數 **1:1 對齊**（設太多會因 CFS throttling 變慢，例如 1 核配 8 緒短文慢至 195 ms）。建議 `replicas: 1`、`CPU limit: 2000m` + `EGM_INTRA_THREADS=2`（不限核 8 並發短文：單副本 8 緒 ~27 QPS vs 8 副本 × 1 緒 ~33 QPS，多開僅提升 ~20% 卻佔 8 倍記憶體）。
 
 ---
 
