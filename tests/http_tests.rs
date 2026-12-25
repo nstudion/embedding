@@ -2,25 +2,31 @@
 
 use anyhow::Result;
 use embedding_gemma_2::http::{
-    generate_token, host_is_loopback, parse_listen_addr, parse_loopback_addr, ApiRequest, ApiResponse,
-    ApiServer,
+    ApiRequest, ApiResponse, ApiServer, ServeConfig, generate_token, host_is_loopback,
+    parse_listen_addr, parse_loopback_addr,
 };
 use embedding_gemma_2::indexer::{EmbedError, EmbedOptions, Embedded, SourceFile};
 use embedding_gemma_2::mcp::{Embedder, McpConfig, McpServer};
 use embedding_gemma_2::store::Store;
-use embedding_gemma_2::{Document, TaskType, BASE_EMBEDDING_DIM, MODEL_ID};
-use serde_json::{json, Value};
+use embedding_gemma_2::{BASE_EMBEDDING_DIM, Document, MODEL_ID, TaskType, TokenLimitExceeded};
+use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::fs;
 use std::io::{Read, Write};
+use std::net::TcpListener;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 const TOKEN: &str = "test-token-123";
 
 struct Fake;
 
 fn fake_vec(text: &str) -> Vec<f32> {
-    if text.contains("牙醫") { vec![0.0, 1.0] } else { vec![1.0, 0.0] }
+    if text.contains("牙醫") {
+        vec![0.0, 1.0]
+    } else {
+        vec![1.0, 0.0]
+    }
 }
 
 impl Embedder for Fake {
@@ -80,9 +86,24 @@ fn api(allow: bool) -> (ApiServer<Fake>, Fx) {
     fs::write(notes.join("meeting.md"), "與陳怡君討論 Zephyrix").unwrap();
     let store = Store::json_open_any(tmp.path().join("store.json"), 2).unwrap();
     let dirs = if allow { vec![notes.clone()] } else { vec![] };
-    let config = McpConfig::new(&dirs, EmbedOptions { dimension: None, batch_size: 4 }, 1_000_000).unwrap();
+    let config = McpConfig::new(
+        &dirs,
+        EmbedOptions {
+            dimension: None,
+            batch_size: 4,
+        },
+        1_000_000,
+    )
+    .unwrap();
     let server = ApiServer::new(McpServer::new(store, Fake, config), TOKEN).unwrap();
-    (server, Fx { _tmp: tmp, notes, outside })
+    (
+        server,
+        Fx {
+            _tmp: tmp,
+            notes,
+            outside,
+        },
+    )
 }
 
 fn req<'a>(method: &'a str, path: &'a str, body: &'a str) -> ApiRequest<'a> {
@@ -103,17 +124,32 @@ fn code(r: &ApiResponse) -> &str {
 #[test]
 fn test_health_needs_no_token_but_v1_does() {
     let (mut s, _fx) = api(false);
-    let r = s.handle(&ApiRequest { authorization: None, ..req("GET", "/health", "") });
+    let r = s.handle(&ApiRequest {
+        authorization: None,
+        ..req("GET", "/health", "")
+    });
     assert_eq!(r.status, 200);
     assert_eq!(r.body["status"], "ok");
 
-    for auth in [None, Some("Bearer wrong"), Some("Basic dGVzdA=="), Some("Bearer"), Some("test-token-123")] {
-        let r = s.handle(&ApiRequest { authorization: auth, ..req("GET", "/v1/stats", "") });
+    for auth in [
+        None,
+        Some("Bearer wrong"),
+        Some("Basic dGVzdA=="),
+        Some("Bearer"),
+        Some("test-token-123"),
+    ] {
+        let r = s.handle(&ApiRequest {
+            authorization: auth,
+            ..req("GET", "/v1/stats", "")
+        });
         assert_eq!(r.status, 401, "auth {auth:?}");
         assert_eq!(code(&r), "unauthorized");
     }
     // Scheme is case-insensitive.
-    let r = s.handle(&ApiRequest { authorization: Some("bearer test-token-123"), ..req("GET", "/v1/stats", "") });
+    let r = s.handle(&ApiRequest {
+        authorization: Some("bearer test-token-123"),
+        ..req("GET", "/v1/stats", "")
+    });
     assert_eq!(r.status, 200);
 }
 
@@ -121,9 +157,26 @@ fn test_health_needs_no_token_but_v1_does() {
 fn test_non_loopback_host_is_forbidden() {
     let (mut s, _fx) = api(false);
     // DNS rebinding: attacker.example resolves to 127.0.0.1 but the Host header gives it away.
-    for host in [Some("attacker.example"), Some("attacker.example:8787"), Some("192.168.1.5:8787"), None] {
-        let r = s.handle(&ApiRequest { host, ..req("GET", "/health", "") });
+    for host in [
+        Some("attacker.example"),
+        Some("attacker.example:8787"),
+        Some("192.168.1.5:8787"),
+        None,
+    ] {
+        let r = s.handle(&ApiRequest {
+            host,
+            ..req("GET", "/v1/stats", "")
+        });
         assert_eq!(r.status, 403, "host {host:?}");
+    }
+    // /health is exempt from Host allowlist so kubelet Pod IP probes succeed.
+    for host in [Some("10.42.0.15:8787"), Some("192.168.1.5:8787"), None] {
+        let r = s.handle(&ApiRequest {
+            host,
+            authorization: None,
+            ..req("GET", "/health", "")
+        });
+        assert_eq!(r.status, 200, "health host {host:?}");
     }
 }
 
@@ -132,10 +185,26 @@ fn test_allowed_hosts_and_non_loopback_bind() {
     let (s, _fx) = api(false);
     let mut s = s.with_allowed_hosts(&["EGM".to_string(), " ".to_string()]);
     for host in ["egm:8787", "egm", "Egm:1", "localhost:8787"] {
-        assert_eq!(s.handle(&ApiRequest { host: Some(host), ..req("GET", "/health", "") }).status, 200, "{host}");
+        assert_eq!(
+            s.handle(&ApiRequest {
+                host: Some(host),
+                ..req("GET", "/v1/stats", "")
+            })
+            .status,
+            200,
+            "{host}"
+        );
     }
     for host in ["egm.evil.com", "evil", "egm:abc", ""] {
-        assert_eq!(s.handle(&ApiRequest { host: Some(host), ..req("GET", "/health", "") }).status, 403, "{host}");
+        assert_eq!(
+            s.handle(&ApiRequest {
+                host: Some(host),
+                ..req("GET", "/v1/stats", "")
+            })
+            .status,
+            403,
+            "{host}"
+        );
     }
     assert!(parse_listen_addr("0.0.0.0:8787", false).is_err());
     assert!(parse_listen_addr("0.0.0.0:8787", true).is_ok());
@@ -143,10 +212,25 @@ fn test_allowed_hosts_and_non_loopback_bind() {
 
 #[test]
 fn test_host_is_loopback() {
-    for ok in ["localhost", "LOCALHOST:8787", "127.0.0.1", "127.0.0.1:1", "[::1]", "[::1]:8787"] {
+    for ok in [
+        "localhost",
+        "LOCALHOST:8787",
+        "127.0.0.1",
+        "127.0.0.1:1",
+        "[::1]",
+        "[::1]:8787",
+    ] {
         assert!(host_is_loopback(ok), "{ok}");
     }
-    for bad in ["", "localhost.evil.com", "127.0.0.1.nip.io", "127.0.0.2", "[::1]x", "localhost:abc", "evil.com:8787"] {
+    for bad in [
+        "",
+        "localhost.evil.com",
+        "127.0.0.1.nip.io",
+        "127.0.0.2",
+        "[::1]x",
+        "localhost:abc",
+        "evil.com:8787",
+    ] {
         assert!(!host_is_loopback(bad), "{bad}");
     }
 }
@@ -171,7 +255,10 @@ fn test_routing_and_body_errors() {
     assert_eq!(s.handle(&req("GET", "/v1/search", "")).status, 405);
     assert_eq!(s.handle(&req("DELETE", "/v1/stats", "")).status, 405);
 
-    let r = s.handle(&ApiRequest { content_type: Some("text/plain"), ..req("POST", "/v1/search", r#"{"query":"x"}"#) });
+    let r = s.handle(&ApiRequest {
+        content_type: Some("text/plain"),
+        ..req("POST", "/v1/search", r#"{"query":"x"}"#)
+    });
     assert_eq!((r.status, code(&r)), (415, "unsupported_media_type"));
     let r = s.handle(&req("POST", "/v1/search", "{bad"));
     assert_eq!((r.status, code(&r)), (400, "invalid_json"));
@@ -190,18 +277,35 @@ fn test_routing_and_body_errors() {
 fn test_index_and_search_flow() {
     let (mut s, fx) = api(true);
     // Empty body = default folder.
-    let r = s.handle(&ApiRequest { content_type: None, ..req("POST", "/v1/index", "") });
+    let r = s.handle(&ApiRequest {
+        content_type: None,
+        ..req("POST", "/v1/index", "")
+    });
     assert_eq!(r.status, 200, "{}", r.body);
     assert_eq!(r.body["added"], 2);
 
-    let r = s.handle(&req("POST", "/v1/search", r#"{"query":"陳怡君","mode":"keyword"}"#));
+    let r = s.handle(&req(
+        "POST",
+        "/v1/search",
+        r#"{"query":"陳怡君","mode":"keyword"}"#,
+    ));
     assert_eq!(r.status, 200);
     let results = r.body["results"].as_array().unwrap();
     assert_eq!(results.len(), 1);
-    assert!(results[0]["file_path"].as_str().unwrap().ends_with("meeting.md"));
+    assert!(
+        results[0]["file_path"]
+            .as_str()
+            .unwrap()
+            .ends_with("meeting.md")
+    );
 
     let r = s.handle(&req("POST", "/v1/search", r#"{"query":"牙醫","top_k":1}"#));
-    assert!(r.body["results"][0]["file_path"].as_str().unwrap().ends_with("todo.md"));
+    assert!(
+        r.body["results"][0]["file_path"]
+            .as_str()
+            .unwrap()
+            .ends_with("todo.md")
+    );
 
     let body = json!({ "path": fx.outside.to_str().unwrap() }).to_string();
     let r = s.handle(&req("POST", "/v1/index", &body));
@@ -217,12 +321,31 @@ fn test_index_and_search_flow() {
     assert_eq!(r.body["documents"], 2);
 }
 
+/// Start an `ApiServer` on an ephemeral loopback port with a shutdown handle.
+fn spawn_server<E: Embedder + Send + 'static>(
+    server: ApiServer<E>,
+    config: ServeConfig,
+) -> (
+    u16,
+    tokio::sync::oneshot::Sender<()>,
+    std::thread::JoinHandle<()>,
+) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let handle = std::thread::spawn(move || server.serve_listener(listener, config, rx).unwrap());
+    (port, tx, handle)
+}
+
 /// Send one raw HTTP/1.1 request and return (status, JSON body).
 fn raw_request(port: u16, request: &str) -> (u16, Value) {
     let mut stream = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
     stream.write_all(request.as_bytes()).unwrap();
     let mut response = String::new();
-    stream.read_to_string(&mut response).unwrap();
+    let _ = stream.read_to_string(&mut response);
     let status: u16 = response.split_whitespace().nth(1).unwrap().parse().unwrap();
     let body = response.split("\r\n\r\n").nth(1).unwrap_or("");
     (status, serde_json::from_str(body).unwrap_or(Value::Null))
@@ -230,15 +353,14 @@ fn raw_request(port: u16, request: &str) -> (u16, Value) {
 
 #[test]
 fn test_real_http_round_trip() {
-    let (mut s, _fx) = api(false);
-    let server = std::sync::Arc::new(tiny_http::Server::http("127.0.0.1:0").unwrap());
-    let port = server.server_addr().to_ip().unwrap().port();
-    let srv = server.clone();
-    let handle = std::thread::spawn(move || s.serve(&srv).unwrap());
+    let (s, _fx) = api(false);
+    let (port, shutdown, handle) = spawn_server(s, ServeConfig::default());
 
     let (status, body) = raw_request(
         port,
-        &format!("GET /v1/stats HTTP/1.1\r\nHost: localhost:{port}\r\nAuthorization: Bearer {TOKEN}\r\nConnection: close\r\n\r\n"),
+        &format!(
+            "GET /v1/stats HTTP/1.1\r\nHost: localhost:{port}\r\nAuthorization: Bearer {TOKEN}\r\nConnection: close\r\n\r\n"
+        ),
     );
     assert_eq!(status, 200);
     assert_eq!(body["documents"], 0);
@@ -254,10 +376,13 @@ fn test_real_http_round_trip() {
     assert_eq!(status, 200);
     assert_eq!(body["results"], json!([]));
 
-    let (status, _) = raw_request(port, &format!("GET /v1/stats HTTP/1.1\r\nHost: localhost:{port}\r\nConnection: close\r\n\r\n"));
+    let (status, _) = raw_request(
+        port,
+        &format!("GET /v1/stats HTTP/1.1\r\nHost: localhost:{port}\r\nConnection: close\r\n\r\n"),
+    );
     assert_eq!(status, 401);
 
-    server.unblock();
+    let _ = shutdown.send(());
     handle.join().unwrap();
 }
 
@@ -267,17 +392,27 @@ fn test_embed_endpoint_in_full_and_embed_only_modes() {
     let mut embed_only = ApiServer::new_embed_only(Fake, TOKEN).unwrap();
 
     // Health reports mode.
-    let h_full = full.handle(&ApiRequest { authorization: None, ..req("GET", "/health", "") });
+    let h_full = full.handle(&ApiRequest {
+        authorization: None,
+        ..req("GET", "/health", "")
+    });
     assert_eq!(h_full.status, 200);
     assert_eq!(h_full.body["mode"], "full");
 
-    let h_only = embed_only.handle(&ApiRequest { authorization: None, ..req("GET", "/health", "") });
+    let h_only = embed_only.handle(&ApiRequest {
+        authorization: None,
+        ..req("GET", "/health", "")
+    });
     assert_eq!(h_only.status, 200);
     assert_eq!(h_only.body["mode"], "embed-only");
 
     for srv in [&mut full, &mut embed_only] {
         // Default task=search-query, dimension=768.
-        let r = srv.handle(&req("POST", "/v1/embed", r#"{"text":"OOMKilled in demo-prod"}"#));
+        let r = srv.handle(&req(
+            "POST",
+            "/v1/embed",
+            r#"{"text":"OOMKilled in demo-prod"}"#,
+        ));
         assert_eq!(r.status, 200, "{}", r.body);
         assert_eq!(r.body["model"], MODEL_ID);
         assert_eq!(r.body["dimension"], BASE_EMBEDDING_DIM);
@@ -316,13 +451,22 @@ fn test_embed_validation_and_security() {
     let mut s = ApiServer::new_embed_only(Fake, TOKEN).unwrap();
 
     // Auth / Host / Method / Content-Type guards.
-    let r = s.handle(&ApiRequest { authorization: None, ..req("POST", "/v1/embed", r#"{"text":"hi"}"#) });
+    let r = s.handle(&ApiRequest {
+        authorization: None,
+        ..req("POST", "/v1/embed", r#"{"text":"hi"}"#)
+    });
     assert_eq!((r.status, code(&r)), (401, "unauthorized"));
-    let r = s.handle(&ApiRequest { host: Some("evil.example"), ..req("POST", "/v1/embed", r#"{"text":"hi"}"#) });
+    let r = s.handle(&ApiRequest {
+        host: Some("evil.example"),
+        ..req("POST", "/v1/embed", r#"{"text":"hi"}"#)
+    });
     assert_eq!((r.status, code(&r)), (403, "forbidden_host"));
     let r = s.handle(&req("GET", "/v1/embed", ""));
     assert_eq!((r.status, code(&r)), (405, "method_not_allowed"));
-    let r = s.handle(&ApiRequest { content_type: Some("text/plain"), ..req("POST", "/v1/embed", r#"{"text":"hi"}"#) });
+    let r = s.handle(&ApiRequest {
+        content_type: Some("text/plain"),
+        ..req("POST", "/v1/embed", r#"{"text":"hi"}"#)
+    });
     assert_eq!((r.status, code(&r)), (415, "unsupported_media_type"));
 
     // Parameter validation.
@@ -340,7 +484,11 @@ fn test_embed_validation_and_security() {
         r#"{"text":"ok","dimension":"256"}"#,
     ] {
         let r = s.handle(&req("POST", "/v1/embed", bad));
-        assert_eq!((r.status, code(&r)), (400, "invalid_params"), "payload: {bad}");
+        assert_eq!(
+            (r.status, code(&r)),
+            (400, "invalid_params"),
+            "payload: {bad}"
+        );
     }
 }
 
@@ -353,25 +501,33 @@ fn test_embed_only_disables_store_routes() {
         ("POST", "/v1/search/file", r#"{"path":"/tmp/x.png"}"#),
         ("POST", "/v1/index", ""),
     ] {
-        let unauth = s.handle(&ApiRequest { authorization: None, ..req(method, path, body) });
-        assert_eq!((unauth.status, code(&unauth)), (401, "unauthorized"), "{method} {path}");
+        let unauth = s.handle(&ApiRequest {
+            authorization: None,
+            ..req(method, path, body)
+        });
+        assert_eq!(
+            (unauth.status, code(&unauth)),
+            (401, "unauthorized"),
+            "{method} {path}"
+        );
 
         let authed = s.handle(&req(method, path, body));
-        assert_eq!((authed.status, code(&authed)), (404, "not_enabled"), "{method} {path}");
+        assert_eq!(
+            (authed.status, code(&authed)),
+            (404, "not_enabled"),
+            "{method} {path}"
+        );
     }
 }
 
 #[test]
 fn test_real_http_embed_round_trip() {
-    let mut s = ApiServer::new_embed_only(Fake, TOKEN).unwrap();
-    let server = std::sync::Arc::new(tiny_http::Server::http("127.0.0.1:0").unwrap());
-    let port = server.server_addr().to_ip().unwrap().port();
-    let srv = server.clone();
-    let handle = std::thread::spawn(move || s.serve(&srv).unwrap());
+    let s = ApiServer::new_embed_only(Fake, TOKEN).unwrap();
+    let (port, shutdown, handle) = spawn_server(s, ServeConfig::default());
 
     let (status, health) = raw_request(
         port,
-        &format!("GET /health HTTP/1.1\r\nHost: localhost:{port}\r\nConnection: close\r\n\r\n"),
+        &format!("GET /health HTTP/1.1\r\nHost: 10.42.0.15:{port}\r\nConnection: close\r\n\r\n"),
     );
     assert_eq!(status, 200);
     assert_eq!(health["mode"], "embed-only");
@@ -390,6 +546,335 @@ fn test_real_http_embed_round_trip() {
     assert_eq!(body["embedding"].as_array().unwrap().len(), 128);
     assert_eq!(body["embedding"][0].as_f64().unwrap(), 2.0);
 
-    server.unblock();
+    let _ = shutdown.send(());
+    handle.join().unwrap();
+}
+
+#[test]
+fn test_huge_content_length_does_not_abort_or_allocate() {
+    let s = ApiServer::new_embed_only(Fake, TOKEN).unwrap();
+    let (port, shutdown, handle) = spawn_server(s, ServeConfig::default());
+
+    // Unauthenticated huge Content-Length is rejected before body read with 401.
+    let (status, _) = raw_request(
+        port,
+        &format!(
+            "POST /v1/embed HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\nContent-Length: 1000000000000000\r\nConnection: close\r\n\r\n"
+        ),
+    );
+    assert_eq!(status, 401);
+
+    // Authenticated huge Content-Length is rejected immediately with 413.
+    let (status, body) = raw_request(
+        port,
+        &format!(
+            "POST /v1/embed HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {TOKEN}\r\nContent-Type: application/json\r\nContent-Length: 1000000000000000\r\nConnection: close\r\n\r\n"
+        ),
+    );
+    assert_eq!(status, 413);
+    assert_eq!(body["error"]["code"], "payload_too_large");
+
+    // Server remains healthy and responsive.
+    let (status, _) = raw_request(
+        port,
+        &format!("GET /health HTTP/1.1\r\nHost: 10.42.0.15:{port}\r\nConnection: close\r\n\r\n"),
+    );
+    assert_eq!(status, 200);
+
+    let _ = shutdown.send(());
+    handle.join().unwrap();
+}
+
+#[test]
+fn test_slowloris_does_not_block_health_and_times_out() {
+    let s = ApiServer::new_embed_only(Fake, TOKEN).unwrap();
+    let cfg = ServeConfig {
+        body_read_timeout: Duration::from_millis(150),
+        ..ServeConfig::default()
+    };
+    let (port, shutdown, handle) = spawn_server(s, cfg);
+
+    // Unauthenticated partial body gets 401 immediately without waiting for the rest.
+    let mut unauth = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+    unauth
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+    unauth
+        .write_all(
+            format!(
+                "POST /v1/embed HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\nContent-Length: 5000\r\nConnection: close\r\n\r\n{{"
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+    let mut resp = String::new();
+    let _ = unauth.read_to_string(&mut resp);
+    assert!(resp.starts_with("HTTP/1.1 401"), "unexpected: {resp}");
+
+    // Authenticated partial body stalls only itself and returns 408; /health stays instant.
+    let mut slow = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+    slow.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+    slow.write_all(
+        format!(
+            "POST /v1/embed HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {TOKEN}\r\nContent-Type: application/json\r\nContent-Length: 5000\r\nConnection: close\r\n\r\n{{"
+        )
+        .as_bytes(),
+    )
+    .unwrap();
+
+    let t0 = Instant::now();
+    let (h_status, _) = raw_request(
+        port,
+        &format!("GET /health HTTP/1.1\r\nHost: 10.42.0.15:{port}\r\nConnection: close\r\n\r\n"),
+    );
+    assert_eq!(h_status, 200);
+    assert!(t0.elapsed() < Duration::from_millis(120));
+
+    let mut slow_resp = String::new();
+    let _ = slow.read_to_string(&mut slow_resp);
+    assert!(
+        slow_resp.starts_with("HTTP/1.1 408"),
+        "unexpected: {slow_resp}"
+    );
+
+    let _ = shutdown.send(());
+    handle.join().unwrap();
+}
+
+#[test]
+fn test_health_is_non_blocking_during_slow_inference() {
+    struct SlowFake;
+    impl Embedder for SlowFake {
+        fn embed_query(&mut self, _: &str, dim: usize) -> Result<Vec<f32>> {
+            Ok(vec![0.0; dim])
+        }
+        fn embed_text(
+            &mut self,
+            _: &str,
+            _: TaskType,
+            _: Option<&str>,
+            dim: usize,
+        ) -> Result<Vec<f32>> {
+            std::thread::sleep(Duration::from_millis(350));
+            Ok(vec![1.0; dim])
+        }
+        fn embed_file(&mut self, _: &Path, dim: usize) -> Result<Vec<f32>> {
+            Ok(vec![0.0; dim])
+        }
+        fn embed_source(
+            &mut self,
+            _: &SourceFile,
+            _: EmbedOptions,
+        ) -> Result<Embedded, EmbedError> {
+            Ok(Embedded::Docs(Vec::new()))
+        }
+    }
+
+    let s = ApiServer::new_embed_only(SlowFake, TOKEN).unwrap();
+    let (port, shutdown, handle) = spawn_server(s, ServeConfig::default());
+
+    let embed_thread = std::thread::spawn(move || {
+        let payload = r#"{"text":"slow"}"#;
+        raw_request(
+            port,
+            &format!(
+                "POST /v1/embed HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {TOKEN}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+                payload.len()
+            ),
+        )
+    });
+
+    std::thread::sleep(Duration::from_millis(40));
+    let t0 = Instant::now();
+    let (h_status, _) = raw_request(
+        port,
+        &format!("GET /health HTTP/1.1\r\nHost: 10.42.0.15:{port}\r\nConnection: close\r\n\r\n"),
+    );
+    assert_eq!(h_status, 200);
+    assert!(
+        t0.elapsed() < Duration::from_millis(120),
+        "/health blocked by inference: {:?}",
+        t0.elapsed()
+    );
+
+    let (e_status, _) = embed_thread.join().unwrap();
+    assert_eq!(e_status, 200);
+
+    let _ = shutdown.send(());
+    handle.join().unwrap();
+}
+
+#[test]
+fn test_embed_token_limit_exceeded_maps_to_400() {
+    struct TooLongFake;
+    impl Embedder for TooLongFake {
+        fn embed_query(&mut self, _: &str, dim: usize) -> Result<Vec<f32>> {
+            Ok(vec![0.0; dim])
+        }
+        fn embed_text(
+            &mut self,
+            _: &str,
+            _: TaskType,
+            _: Option<&str>,
+            _: usize,
+        ) -> Result<Vec<f32>> {
+            Err(TokenLimitExceeded {
+                actual: 2048,
+                max: 1024,
+            }
+            .into())
+        }
+        fn embed_file(&mut self, _: &Path, dim: usize) -> Result<Vec<f32>> {
+            Ok(vec![0.0; dim])
+        }
+        fn embed_source(
+            &mut self,
+            _: &SourceFile,
+            _: EmbedOptions,
+        ) -> Result<Embedded, EmbedError> {
+            Ok(Embedded::Docs(Vec::new()))
+        }
+    }
+
+    let mut s = ApiServer::new_embed_only(TooLongFake, TOKEN).unwrap();
+    let r = s.handle(&req("POST", "/v1/embed", r#"{"text":"very long"}"#));
+    assert_eq!((r.status, code(&r)), (400, "token_limit_exceeded"));
+}
+
+#[test]
+fn test_health_returns_503_after_worker_panic() {
+    struct PanicFake;
+    impl Embedder for PanicFake {
+        fn embed_query(&mut self, _: &str, dim: usize) -> Result<Vec<f32>> {
+            Ok(vec![0.0; dim])
+        }
+        fn embed_text(
+            &mut self,
+            _: &str,
+            _: TaskType,
+            _: Option<&str>,
+            _: usize,
+        ) -> Result<Vec<f32>> {
+            panic!("simulated worker panic");
+        }
+        fn embed_file(&mut self, _: &Path, dim: usize) -> Result<Vec<f32>> {
+            Ok(vec![0.0; dim])
+        }
+        fn embed_source(
+            &mut self,
+            _: &SourceFile,
+            _: EmbedOptions,
+        ) -> Result<Embedded, EmbedError> {
+            Ok(Embedded::Docs(Vec::new()))
+        }
+    }
+
+    let s = ApiServer::new_embed_only(PanicFake, TOKEN).unwrap();
+    let (port, shutdown, handle) = spawn_server(s, ServeConfig::default());
+
+    let (h_before, _) = raw_request(
+        port,
+        &format!("GET /health HTTP/1.1\r\nHost: 10.42.0.15:{port}\r\nConnection: close\r\n\r\n"),
+    );
+    assert_eq!(h_before, 200);
+
+    let payload = r#"{"text":"boom"}"#;
+    let (crash_status, _) = raw_request(
+        port,
+        &format!(
+            "POST /v1/embed HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {TOKEN}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+            payload.len()
+        ),
+    );
+    assert_eq!(crash_status, 500);
+
+    let (h_after, body) = raw_request(
+        port,
+        &format!("GET /health HTTP/1.1\r\nHost: 10.42.0.15:{port}\r\nConnection: close\r\n\r\n"),
+    );
+    assert_eq!(h_after, 503);
+    assert_eq!(body["error"]["code"], "worker_unavailable");
+
+    let _ = shutdown.send(());
+    handle.join().unwrap();
+}
+
+#[test]
+fn test_queued_timed_out_request_is_skipped() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct CountingSlowFake {
+        calls: Arc<AtomicUsize>,
+    }
+    impl Embedder for CountingSlowFake {
+        fn embed_query(&mut self, _: &str, dim: usize) -> Result<Vec<f32>> {
+            Ok(vec![0.0; dim])
+        }
+        fn embed_text(
+            &mut self,
+            _: &str,
+            _: TaskType,
+            _: Option<&str>,
+            dim: usize,
+        ) -> Result<Vec<f32>> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            std::thread::sleep(Duration::from_millis(260));
+            Ok(vec![1.0; dim])
+        }
+        fn embed_file(&mut self, _: &Path, dim: usize) -> Result<Vec<f32>> {
+            Ok(vec![0.0; dim])
+        }
+        fn embed_source(
+            &mut self,
+            _: &SourceFile,
+            _: EmbedOptions,
+        ) -> Result<Embedded, EmbedError> {
+            Ok(Embedded::Docs(Vec::new()))
+        }
+    }
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    let s = ApiServer::new_embed_only(
+        CountingSlowFake {
+            calls: calls.clone(),
+        },
+        TOKEN,
+    )
+    .unwrap();
+    let cfg = ServeConfig {
+        request_timeout: Duration::from_millis(120),
+        ..ServeConfig::default()
+    };
+    let (port, shutdown, handle) = spawn_server(s, cfg);
+
+    let send = move || {
+        let payload = r#"{"text":"slow"}"#;
+        raw_request(
+            port,
+            &format!(
+                "POST /v1/embed HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {TOKEN}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+                payload.len()
+            ),
+        )
+    };
+    let t1 = std::thread::spawn(send);
+    std::thread::sleep(Duration::from_millis(30));
+    let t2 = std::thread::spawn(send);
+
+    let (s1, _) = t1.join().unwrap();
+    let (s2, _) = t2.join().unwrap();
+    assert_eq!(s1, 504);
+    assert_eq!(s2, 504);
+
+    // Wait past the first request's sleep so the worker drains the queue.
+    std::thread::sleep(Duration::from_millis(220));
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        1,
+        "timed-out queued request should have been skipped"
+    );
+
+    let _ = shutdown.send(());
     handle.join().unwrap();
 }

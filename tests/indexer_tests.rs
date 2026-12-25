@@ -1,8 +1,8 @@
 //! Incremental indexing logic, tested with a fake embedder (no ONNX models needed).
 
 use embedding_gemma_2::indexer::{
-    collapse_fingerprints, scan_dir, sync_sources, EmbedError, Embedded, IndexStore, SourceFile, SourceKind,
-    META_CONTENT_HASH, META_FILE_PATH,
+    EmbedError, Embedded, IndexStore, META_CONTENT_HASH, META_FILE_PATH, SourceFile, SourceKind,
+    collapse_fingerprints, scan_dir, sync_sources,
 };
 use embedding_gemma_2::{Document, VectorStore};
 use std::collections::HashMap;
@@ -26,7 +26,10 @@ fn fake_embed(file: &SourceFile) -> anyhow::Result<Embedded> {
     ))
 }
 
-fn sync(store: &mut VectorStore, dir: &Path) -> (embedding_gemma_2::indexer::SyncReport, Vec<String>) {
+fn sync(
+    store: &mut VectorStore,
+    dir: &Path,
+) -> (embedding_gemma_2::indexer::SyncReport, Vec<String>) {
     let (root, files) = scan_dir(dir, 1_000_000).unwrap();
     let mut embedded = Vec::new();
     let report = sync_sources(
@@ -206,7 +209,12 @@ fn test_legacy_documents_are_reembedded() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path();
     fs::write(dir.join("a.md"), "new").unwrap();
-    let key = dir.canonicalize().unwrap().join("a.md").display().to_string();
+    let key = dir
+        .canonicalize()
+        .unwrap()
+        .join("a.md")
+        .display()
+        .to_string();
 
     let mut store = VectorStore::new(2);
     store
@@ -256,7 +264,12 @@ fn test_scan_dir_filters() {
     assert!(root.is_absolute());
     let got: Vec<(String, SourceKind)> = files
         .iter()
-        .map(|f| (f.path.file_name().unwrap().to_string_lossy().into_owned(), f.kind))
+        .map(|f| {
+            (
+                f.path.file_name().unwrap().to_string_lossy().into_owned(),
+                f.kind,
+            )
+        })
         .collect();
     assert_eq!(
         got,
@@ -283,4 +296,173 @@ fn test_collapse_fingerprints() {
     assert_eq!(fps["/b"], None);
     assert_eq!(fps["/c"], None);
     assert_eq!(fps["/d"], None);
+}
+
+#[test]
+fn test_chunk_text_hard_splits_unpunctuated_long_paragraphs() {
+    use embedding_gemma_2::indexer::chunk_text;
+
+    let ascii = "a".repeat(1500);
+    let chunks = chunk_text(&ascii, 600);
+    assert_eq!(chunks.len(), 3);
+    assert!(chunks.iter().all(|c| c.chars().count() <= 600));
+    assert_eq!(chunks.concat(), ascii);
+
+    let cjk = "漢".repeat(1300);
+    let cjk_chunks = chunk_text(&cjk, 600);
+    assert_eq!(cjk_chunks.len(), 3);
+    assert!(cjk_chunks.iter().all(|c| c.chars().count() <= 600));
+    assert_eq!(cjk_chunks.concat(), cjk);
+}
+
+#[cfg(unix)]
+#[test]
+fn test_unreadable_subdir_does_not_delete_existing_index() {
+    use embedding_gemma_2::indexer::{scan_dir_checked, sync_sources_checked};
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let sub = dir.join("private");
+    fs::create_dir(&sub).unwrap();
+    fs::write(dir.join("root.md"), "root note").unwrap();
+    fs::write(sub.join("secret.md"), "sub note").unwrap();
+
+    let mut store = VectorStore::new(2);
+    sync(&mut store, dir);
+    assert_eq!(store.len(), 2);
+
+    // Make subdir unreadable (skip assertion if running as root, which bypasses chmod 000).
+    let orig = fs::metadata(&sub).unwrap().permissions();
+    fs::set_permissions(&sub, fs::Permissions::from_mode(0o000)).unwrap();
+    let scan = scan_dir_checked(dir, 1_000_000).unwrap();
+    if !scan.unreadable.is_empty() {
+        let report = sync_sources_checked(
+            &mut store,
+            &scan.root,
+            &scan.files,
+            &scan.unreadable,
+            &scan.skipped,
+            |f| Ok(fake_embed(f)?),
+            |_, _| {},
+        )
+        .unwrap();
+        assert_eq!(report.removed, 0);
+        assert_eq!(store.len(), 2);
+        assert!(!report.skipped.is_empty());
+    }
+    fs::set_permissions(&sub, orig).unwrap();
+}
+
+#[test]
+fn test_oversized_media_preserves_existing_index() {
+    use embedding_gemma_2::indexer::{scan_dir_checked, sync_sources_checked};
+    use embedding_gemma_2::vision::MAX_IMAGE_FILE_BYTES;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let img = dir.join("huge.png");
+    let f = fs::File::create(&img).unwrap();
+    f.set_len(MAX_IMAGE_FILE_BYTES + 1).unwrap();
+    drop(f);
+
+    let key = img.canonicalize().unwrap().display().to_string();
+    let mut store = VectorStore::new(2);
+    store
+        .add(Document {
+            id: key.clone(),
+            title: Some("huge.png".into()),
+            content: "[Image]".into(),
+            embedding: vec![1.0, 0.0],
+            metadata: HashMap::from([
+                (META_FILE_PATH.to_string(), key.clone()),
+                (META_CONTENT_HASH.to_string(), "oldhash".into()),
+            ]),
+        })
+        .unwrap();
+
+    let scan = scan_dir_checked(dir, 1_000_000).unwrap();
+    assert!(scan.files.is_empty());
+    assert_eq!(scan.skipped.len(), 1);
+
+    let report = sync_sources_checked(
+        &mut store,
+        &scan.root,
+        &scan.files,
+        &scan.unreadable,
+        &scan.skipped,
+        |_| panic!("should not embed skipped oversized media"),
+        |_, _| {},
+    )
+    .unwrap();
+    assert_eq!(report.removed, 0);
+    assert_eq!(report.skipped.len(), 1);
+    assert_eq!(store.len(), 1);
+}
+
+#[test]
+fn test_indexer_version_bumped_invalidates_v1_fingerprints() {
+    use embedding_gemma_2::indexer::INDEXER_VERSION;
+
+    assert!(
+        INDEXER_VERSION.starts_with("egm-indexer-2"),
+        "expected INDEXER_VERSION v2, got {INDEXER_VERSION}"
+    );
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let bytes = b"long note content";
+    fs::write(dir.join("a.md"), bytes).unwrap();
+    let key = dir
+        .canonicalize()
+        .unwrap()
+        .join("a.md")
+        .display()
+        .to_string();
+
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"egm-indexer-1;text-chunk=600;audio-seg=10s/1s");
+    hasher.update(&[0]);
+    hasher.update(bytes);
+    let old_hash = hasher.finalize().to_hex().to_string();
+
+    let mut store = VectorStore::new(2);
+    store
+        .add(Document {
+            id: format!("{key}:0"),
+            title: None,
+            content: "old".into(),
+            embedding: vec![0.0, 1.0],
+            metadata: HashMap::from([
+                (META_FILE_PATH.to_string(), key),
+                (META_CONTENT_HASH.to_string(), old_hash),
+            ]),
+        })
+        .unwrap();
+
+    let (report, embedded) = sync(&mut store, dir);
+    assert_eq!(report.updated, 1);
+    assert_eq!(embedded, vec!["a.md"]);
+}
+
+#[cfg(unix)]
+#[test]
+fn test_store_files_are_created_with_0600_permissions() {
+    use embedding_gemma_2::store::Store;
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let p1 = tmp.path().join("store_direct.json");
+    VectorStore::new(2).save_to_file(&p1).unwrap();
+    assert_eq!(
+        fs::metadata(&p1).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+
+    let p2 = tmp.path().join("store_atomic.json");
+    let mut store = Store::json_open_any(p2.clone(), 2).unwrap();
+    store.finish().unwrap();
+    assert_eq!(
+        fs::metadata(&p2).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
 }

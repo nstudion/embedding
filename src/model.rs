@@ -15,15 +15,15 @@
 //! - **Text-only 模式**：[`EmbeddingGemma::new_text_only`] 只載入語言主幹（~166 MB Q4）與
 //!   `tokenizer.json`，略過 ~285 MB 的視覺／音訊編碼器，適合 `--embed-only` 微服務。
 
-use anyhow::{anyhow, Result};
+use anyhow::{Result, anyhow};
 use ndarray::Array2;
 use ort::inputs;
-use ort::session::builder::AutoDevicePolicy;
 use ort::session::Session;
+use ort::session::builder::AutoDevicePolicy;
 use ort::value::Value;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
-use tokenizers::{PaddingParams, TruncationParams, Tokenizer};
+use tokenizers::{PaddingParams, Tokenizer, TruncationParams};
 
 use crate::audio::{self, AudioEncoder};
 use crate::task::TaskType;
@@ -33,8 +33,66 @@ use crate::vision::VisionEncoder;
 pub const DEFAULT_MAX_LENGTH: usize = 8192;
 /// EmbeddingGemma 2 原生輸出向量維度（支援透過 MRL 向下截斷）。
 pub const BASE_EMBEDDING_DIM: usize = 768;
-/// 回傳給呼叫端的模型識別名稱（例如供 `nstudion-sre-agent` 記錄模型版本）。
+/// 回傳給呼叫端的模型識別名稱（例如供外部呼叫端記錄模型版本）。
 pub const MODEL_ID: &str = "embeddinggemma-2";
+
+/// 當文字輸入經 tokenizer 切分後超過上限時回傳的結構化錯誤。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TokenLimitExceeded {
+    pub actual: usize,
+    pub max: usize,
+}
+
+impl std::fmt::Display for TokenLimitExceeded {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "Input exceeds maximum token limit ({} > {} tokens)",
+            self.actual, self.max
+        )
+    }
+}
+
+impl std::error::Error for TokenLimitExceeded {}
+
+/// 模型載入選項（最大序列長度與 ONNX Runtime intra-op 執行緒數）。
+#[derive(Debug, Clone, Copy)]
+pub struct ModelOptions {
+    pub max_length: usize,
+    pub intra_threads: Option<usize>,
+}
+
+impl Default for ModelOptions {
+    fn default() -> Self {
+        Self {
+            max_length: DEFAULT_MAX_LENGTH,
+            intra_threads: None,
+        }
+    }
+}
+
+/// 需要消毒的多模態保留特殊 token（避免純文字輸入觸發空特徵張量推論錯誤）。
+const MULTIMODAL_SPECIAL_TOKENS: &[&str] = &[
+    "<|image|>",
+    "<|audio|>",
+    "<|video|>",
+    "<|image>",
+    "<image|>",
+    "<|audio>",
+    "<audio|>",
+];
+
+/// 將文字中出現的多模態保留特殊 token 在 `<` 後插入空白，使其退化為一般文字而非特殊佔位 token。
+pub fn sanitize_multimodal_tokens(text: &str) -> String {
+    let mut out = text.to_string();
+    for tok in MULTIMODAL_SPECIAL_TOKENS {
+        if out.contains(tok) {
+            let safe = format!("< {}", &tok[1..]);
+            out = out.replace(tok, &safe);
+        }
+    }
+    out
+}
 
 // ── Gemma 4 多模態特殊 Token ID（對應 models/config.json）────────────────────────
 /// Sentence begin token (`<bos>`).
@@ -42,17 +100,17 @@ pub const BOS_TOKEN_ID: i64 = 2;
 /// Sentence end token (`<eos>`).
 pub const EOS_TOKEN_ID: i64 = 1;
 /// Begin-of-image marker (`<|image>`).
-pub const BOI_TOKEN_ID: i64 = 255999;   // <|image>
+pub const BOI_TOKEN_ID: i64 = 255999; // <|image>
 /// Image soft-token placeholder (`<|image|>`), repeated `num_soft_tokens` times.
 pub const IMAGE_TOKEN_ID: i64 = 258880; // <|image|>
 /// End-of-image marker (`<image|>`).
-pub const EOI_TOKEN_ID: i64 = 258882;   // <image|>
+pub const EOI_TOKEN_ID: i64 = 258882; // <image|>
 /// Begin-of-audio marker (`<|audio>`).
-pub const BOA_TOKEN_ID: i64 = 256000;   // <|audio>
+pub const BOA_TOKEN_ID: i64 = 256000; // <|audio>
 /// Audio soft-token placeholder (`<|audio|>`), repeated `num_soft_tokens` times.
 pub const AUDIO_TOKEN_ID: i64 = 258881; // <|audio|>
 /// End-of-audio marker (`<audio|>`).
-pub const EOA_TOKEN_ID: i64 = 258883;   // <audio|>
+pub const EOA_TOKEN_ID: i64 = 258883; // <audio|>
 
 /// 標記送進 [`EmbeddingGemma::run_media`] 的媒體模態來源。
 #[derive(Debug, Clone, Copy)]
@@ -78,7 +136,7 @@ pub fn get_or_init_env() -> Result<&'static ort::environment::Environment> {
     if let Some(env) = GLOBAL_ENV.get() {
         return Ok(env);
     }
-    let _guard = ENV_LOCK.lock().unwrap();
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(env) = GLOBAL_ENV.get() {
         return Ok(env);
     }
@@ -120,6 +178,11 @@ fn locate_text_model(dir: &Path) -> Result<(PathBuf, PathBuf)> {
 impl EmbeddingGemma {
     /// 從模型目錄載入完整多模態引擎；視覺／音訊編碼器若不存在則維持 `None` 而不報錯。
     pub fn new<P: AsRef<Path>>(model_dir: P) -> Result<Self> {
+        Self::new_with_options(model_dir, ModelOptions::default())
+    }
+
+    /// 依指定 [`ModelOptions`] 從模型目錄載入完整多模態引擎。
+    pub fn new_with_options<P: AsRef<Path>>(model_dir: P, opts: ModelOptions) -> Result<Self> {
         let dir = model_dir.as_ref();
         let (model_path, tokenizer_path) = locate_text_model(dir)?;
 
@@ -139,19 +202,27 @@ impl EmbeddingGemma {
             None
         };
 
-        Self::new_with_components(
+        Self::new_with_components_and_options(
             model_path,
             tokenizer_path,
             vision_path,
             audio_path,
-            DEFAULT_MAX_LENGTH,
+            opts,
         )
     }
 
     /// 僅載入純文字骨幹與 tokenizer，略過視覺和音訊編碼器（給 `--embed-only` / `--text-only` 用，省約 285 MB）。
     pub fn new_text_only<P: AsRef<Path>>(model_dir: P) -> Result<Self> {
+        Self::new_text_only_with_options(model_dir, ModelOptions::default())
+    }
+
+    /// 依指定 [`ModelOptions`] 僅載入純文字骨幹與 tokenizer。
+    pub fn new_text_only_with_options<P: AsRef<Path>>(
+        model_dir: P,
+        opts: ModelOptions,
+    ) -> Result<Self> {
         let (model_path, tokenizer_path) = locate_text_model(model_dir.as_ref())?;
-        Self::new_with_components(model_path, tokenizer_path, None, None, DEFAULT_MAX_LENGTH)
+        Self::new_with_components_and_options(model_path, tokenizer_path, None, None, opts)
     }
 
     /// 以明確檔案路徑初始化各模態編碼器，並設定 tokenizer 截斷上限與 ONNX Session。
@@ -162,14 +233,41 @@ impl EmbeddingGemma {
         audio_path: Option<PathBuf>,
         max_length: usize,
     ) -> Result<Self> {
+        Self::new_with_components_and_options(
+            model_path,
+            tokenizer_path,
+            vision_path,
+            audio_path,
+            ModelOptions {
+                max_length,
+                intra_threads: None,
+            },
+        )
+    }
+
+    /// 以明確檔案路徑與 [`ModelOptions`] 初始化各模態編碼器。
+    pub fn new_with_components_and_options<P1: AsRef<Path>, P2: AsRef<Path>>(
+        model_path: P1,
+        tokenizer_path: P2,
+        vision_path: Option<PathBuf>,
+        audio_path: Option<PathBuf>,
+        opts: ModelOptions,
+    ) -> Result<Self> {
         let model_path = model_path.as_ref();
         let tokenizer_path = tokenizer_path.as_ref();
+        let max_length = opts.max_length;
 
         if !model_path.exists() {
-            return Err(anyhow!("Model file does not exist: {}", model_path.display()));
+            return Err(anyhow!(
+                "Model file does not exist: {}",
+                model_path.display()
+            ));
         }
         if !tokenizer_path.exists() {
-            return Err(anyhow!("Tokenizer file does not exist: {}", tokenizer_path.display()));
+            return Err(anyhow!(
+                "Tokenizer file does not exist: {}",
+                tokenizer_path.display()
+            ));
         }
 
         let mut tokenizer = Tokenizer::from_file(tokenizer_path)
@@ -186,20 +284,31 @@ impl EmbeddingGemma {
         let env = get_or_init_env()?;
 
         // 故意指定 PreferCPU：避免在 macOS 上自動挑到 CoreML EP 時，因空張量 (0, 512) 導致推論失敗。
-        let session = Session::builder(env)
+        let mut builder = Session::builder(env)
             .map_err(|e| anyhow!("Failed to create SessionBuilder: {e}"))?
             .with_auto_device(AutoDevicePolicy::PreferCPU)
             .map_err(|e| anyhow!("Failed to set device policy: {e}"))?
+            .with_inter_threads(1)
+            .map_err(|e| anyhow!("Failed to set inter-op threads: {e}"))?;
+        if let Some(threads) = opts.intra_threads.filter(|&n| n > 0) {
+            builder = builder
+                .with_intra_threads(threads)
+                .map_err(|e| anyhow!("Failed to set intra-op threads: {e}"))?;
+        }
+        let session = builder
             .commit_from_file(model_path)
             .map_err(|e| anyhow!("Failed to load ONNX model: {e}"))?;
 
         // 視覺／音訊編碼器載入失敗時只印警告並降級為 None，不影響純文字推論。
         let vision_encoder = match vision_path {
             Some(p) if p.exists() => {
-                match VisionEncoder::new(&p, env) {
+                match VisionEncoder::new_with_threads(&p, env, opts.intra_threads) {
                     Ok(enc) => Some(enc),
                     Err(e) => {
-                        eprintln!("Warning: Failed to load vision encoder at {}: {e}", p.display());
+                        eprintln!(
+                            "Warning: Failed to load vision encoder at {}: {e}",
+                            p.display()
+                        );
                         None
                     }
                 }
@@ -209,10 +318,13 @@ impl EmbeddingGemma {
 
         let audio_encoder = match audio_path {
             Some(p) if p.exists() => {
-                match AudioEncoder::new(&p, env) {
+                match AudioEncoder::new_with_threads(&p, env, opts.intra_threads) {
                     Ok(enc) => Some(enc),
                     Err(e) => {
-                        eprintln!("Warning: Failed to load audio encoder at {}: {e}", p.display());
+                        eprintln!(
+                            "Warning: Failed to load audio encoder at {}: {e}",
+                            p.display()
+                        );
                         None
                     }
                 }
@@ -249,6 +361,53 @@ impl EmbeddingGemma {
             }))
             .map_err(|e| anyhow!("Failed to set truncation: {e}"))?;
         Ok(())
+    }
+
+    /// 檢查消毒後的輸入文字 token 數是否超過 `max_tokens`（含 BOS/EOS 特殊標記）。
+    pub fn check_token_limit(&mut self, text: &str, max_tokens: usize) -> Result<()> {
+        let sanitized = sanitize_multimodal_tokens(text);
+        self.tokenizer
+            .with_truncation(None)
+            .map_err(|e| anyhow!("Failed to disable truncation for token check: {e}"))?;
+        let enc_res = self.tokenizer.encode(sanitized, true);
+        let restore_res = self.tokenizer.with_truncation(Some(TruncationParams {
+            max_length: self.max_length,
+            ..Default::default()
+        }));
+        restore_res.map_err(|e| anyhow!("Failed to restore truncation: {e}"))?;
+        let enc = enc_res.map_err(|e| anyhow!("Tokenization error: {e}"))?;
+        let actual = enc.len();
+        if actual > max_tokens {
+            return Err(TokenLimitExceeded {
+                actual,
+                max: max_tokens,
+            }
+            .into());
+        }
+        Ok(())
+    }
+
+    /// 依指定任務與可選 token 上限編碼單筆文字。
+    pub fn encode_text_with_limit(
+        &mut self,
+        text: &str,
+        task: TaskType,
+        title: Option<&str>,
+        dimension: Option<usize>,
+        max_tokens: Option<usize>,
+    ) -> Result<Vec<f32>> {
+        let formatted = match task {
+            TaskType::Document => TaskType::format_document(title, text),
+            other => other.format_text(text),
+        };
+        if let Some(limit) = max_tokens {
+            self.check_token_limit(&formatted, limit)?;
+        }
+        let results = self.encode_raw_batch(&[formatted.as_str()], dimension)?;
+        results
+            .into_iter()
+            .next()
+            .ok_or_else(|| anyhow!("No embedding produced"))
     }
 
     /// 編碼單筆文字（自動套用 `TaskType` 前綴，並可選用 MRL 截斷維度）。
@@ -300,13 +459,18 @@ impl EmbeddingGemma {
         prompt: Option<&str>,
         dimension: Option<usize>,
     ) -> Result<Vec<f32>> {
-        let vision_encoder = self
-            .vision_encoder
-            .as_mut()
-            .ok_or_else(|| anyhow!("Vision encoder is not loaded. Ensure vision_encoder_q4.onnx exists in models/"))?;
+        let vision_encoder = self.vision_encoder.as_mut().ok_or_else(|| {
+            anyhow!("Vision encoder is not loaded. Ensure vision_encoder_q4.onnx exists in models/")
+        })?;
 
         let (image_features, num_soft_tokens) = vision_encoder.encode_image(image_path)?;
-        self.run_media(Media::Image, image_features, num_soft_tokens, prompt, dimension)
+        self.run_media(
+            Media::Image,
+            image_features,
+            num_soft_tokens,
+            prompt,
+            dimension,
+        )
     }
 
     /// 將音訊檔編碼至共享的 768 維語意向量空間。
@@ -342,13 +506,18 @@ impl EmbeddingGemma {
         prompt: Option<&str>,
         dimension: Option<usize>,
     ) -> Result<Vec<f32>> {
-        let audio_encoder = self
-            .audio_encoder
-            .as_mut()
-            .ok_or_else(|| anyhow!("Audio encoder is not loaded. Ensure audio_encoder_q4.onnx exists in models/"))?;
+        let audio_encoder = self.audio_encoder.as_mut().ok_or_else(|| {
+            anyhow!("Audio encoder is not loaded. Ensure audio_encoder_q4.onnx exists in models/")
+        })?;
 
         let (audio_features, num_soft_tokens) = audio_encoder.encode_samples(samples)?;
-        self.run_media(Media::Audio, audio_features, num_soft_tokens, prompt, dimension)
+        self.run_media(
+            Media::Audio,
+            audio_features,
+            num_soft_tokens,
+            prompt,
+            dimension,
+        )
     }
 
     /// 載入任意長度的音訊檔並切分為約 10 秒（重疊 1 秒）的片段分別編碼；短音訊只會產生 1 個片段。
@@ -381,7 +550,11 @@ impl EmbeddingGemma {
                 Ok(AudioSegment {
                     start_secs: start as f32 / rate,
                     end_secs: end as f32 / rate,
-                    embedding: self.encode_audio_samples(&samples[start..end], prompt, dimension)?,
+                    embedding: self.encode_audio_samples(
+                        &samples[start..end],
+                        prompt,
+                        dimension,
+                    )?,
                 })
             })
             .collect()
@@ -407,7 +580,10 @@ impl EmbeddingGemma {
         token_ids.push(end);
 
         if let Some(p) = prompt {
-            let enc = self.tokenizer.encode(p, false)
+            let safe_prompt = sanitize_multimodal_tokens(p);
+            let enc = self
+                .tokenizer
+                .encode(safe_prompt, false)
                 .map_err(|e| anyhow!("Prompt tokenization error: {e}"))?;
             token_ids.extend(enc.get_ids().iter().map(|&id| id as i64));
         }
@@ -457,16 +633,21 @@ impl EmbeddingGemma {
         }
 
         // 動態設定同批補齊至最長序列（避免整個 tokenizer 被複製，亦保留前面設定的 truncation 上限）。
-        self.tokenizer
-            .with_padding(Some(PaddingParams {
-                strategy: tokenizers::PaddingStrategy::BatchLongest,
-                ..Default::default()
-            }));
+        self.tokenizer.with_padding(Some(PaddingParams {
+            strategy: tokenizers::PaddingStrategy::BatchLongest,
+            ..Default::default()
+        }));
+
+        // 消毒多模態特殊 token，避免純文字輸入觸發空特徵張量錯誤。
+        let sanitized: Vec<String> = texts
+            .iter()
+            .map(|t| sanitize_multimodal_tokens(t))
+            .collect();
 
         // `add_special_tokens = true` 會自動加上 Gemma 的 BOS/EOS。
         let encodings = self
             .tokenizer
-            .encode_batch(texts.to_vec(), true)
+            .encode_batch(sanitized, true)
             .map_err(|e| anyhow!("Batch tokenization error: {e}"))?;
 
         let batch_size = encodings.len();
@@ -512,6 +693,17 @@ impl EmbeddingGemma {
         let full_slice = emb_array
             .as_slice()
             .ok_or_else(|| anyhow!("Failed to convert tensor to slice"))?;
+
+        let expected_len = batch_size
+            .checked_mul(BASE_EMBEDDING_DIM)
+            .ok_or_else(|| anyhow!("Embedding output size overflow"))?;
+        if full_slice.len() < expected_len {
+            return Err(anyhow!(
+                "Unexpected embedding output length: got {}, expected at least {}",
+                full_slice.len(),
+                expected_len
+            ));
+        }
 
         let mut results = Vec::with_capacity(batch_size);
         for i in 0..batch_size {

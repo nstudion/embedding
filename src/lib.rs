@@ -59,11 +59,11 @@ pub mod vision;
 // ── 對外便利 re-export（供 binary 與外部 crate 直接引用）────────────────────────
 pub use audio::AudioEncoder;
 pub use model::{
-    cosine_similarity, truncate_and_normalize, AudioSegment, EmbeddingGemma, BASE_EMBEDDING_DIM,
-    DEFAULT_MAX_LENGTH, MODEL_ID,
+    AudioSegment, BASE_EMBEDDING_DIM, DEFAULT_MAX_LENGTH, EmbeddingGemma, MODEL_ID, ModelOptions,
+    TokenLimitExceeded, cosine_similarity, sanitize_multimodal_tokens, truncate_and_normalize,
 };
+#[cfg(feature = "pgvector")]
+pub use pg_store::PgVectorStore;
 pub use task::TaskType;
 pub use vector_store::{Document, SearchResult, VectorStore};
 pub use vision::VisionEncoder;
-#[cfg(feature = "pgvector")]
-pub use pg_store::PgVectorStore;

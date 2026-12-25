@@ -12,7 +12,7 @@
 //!
 //! 注意：所有啟動橫幅皆用 `eprintln!` 輸出至 `stderr`，確保 `serve` 模式的 `stdout` 保持純淨 JSON-RPC。
 
-use anyhow::{anyhow, Result};
+use anyhow::{Result, anyhow};
 use clap::{Parser, Subcommand};
 use colored::Colorize;
 use indicatif::{ProgressBar, ProgressStyle};
@@ -20,23 +20,26 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-use embedding_gemma_2::audio::is_audio_path;
-use embedding_gemma_2::search::{hybrid_search, keyword_terms, HybridHit, SearchMode};
-use embedding_gemma_2::indexer::{
-    embed_source, scan_dir, sync_sources, EmbedError, EmbedOptions, FileOutcome, SourceKind,
-    META_CONTENT_HASH,
-};
-use embedding_gemma_2::http::{generate_token, parse_listen_addr, ApiServer};
-use embedding_gemma_2::mcp::{McpConfig, McpServer, ModelEmbedder};
-use embedding_gemma_2::store::Store;
-use embedding_gemma_2::{cosine_similarity, EmbeddingGemma, TaskType, BASE_EMBEDDING_DIM};
 #[cfg(feature = "pgvector")]
 use embedding_gemma_2::PgVectorStore;
+use embedding_gemma_2::audio::is_audio_path;
+use embedding_gemma_2::http::{ApiServer, ServeConfig, generate_token, parse_listen_addr};
+use embedding_gemma_2::indexer::{
+    EmbedError, EmbedOptions, FileOutcome, META_CONTENT_HASH, SourceKind, embed_source,
+    scan_dir_checked, sync_sources_checked,
+};
+use embedding_gemma_2::mcp::{McpConfig, McpServer, ModelEmbedder};
+use embedding_gemma_2::search::{HybridHit, SearchMode, hybrid_search, keyword_terms};
+use embedding_gemma_2::store::Store;
+use embedding_gemma_2::{
+    BASE_EMBEDDING_DIM, DEFAULT_MAX_LENGTH, EmbeddingGemma, ModelOptions, TaskType,
+    cosine_similarity,
+};
 
 #[derive(Parser)]
 #[command(name = "embedding-gemma-2")]
 #[command(author = "nstudion")]
-#[command(version = "0.2.0")]
+#[command(version)]
 #[command(
     about = "High-performance Multimodal EmbeddingGemma 2 (Text, Image, Audio) semantic toolkit in Rust",
     long_about = None
@@ -45,6 +48,10 @@ struct Cli {
     /// Path to model directory (contains model_q4.onnx, vision_encoder_q4.onnx, audio_encoder_q4.onnx, tokenizer.json)
     #[arg(short, long, env = "EGM_MODEL_DIR", default_value = "models")]
     model_dir: PathBuf,
+
+    /// ONNX Runtime intra-op thread count (optional; e.g. 2 for small edge containers)
+    #[arg(long, env = "EGM_INTRA_THREADS")]
+    intra_threads: Option<usize>,
 
     #[command(subcommand)]
     command: Commands,
@@ -124,7 +131,7 @@ enum Commands {
 
         /// PostgreSQL connection URL; when set, uses the pgvector backend instead of the JSON file
         #[cfg(feature = "pgvector")]
-        #[arg(long, env = "PGVECTOR_URL")]
+        #[arg(long, env = "PGVECTOR_URL", hide_env_values = true)]
         db_url: Option<String>,
 
         /// pgvector table name (used with --db-url)
@@ -174,8 +181,17 @@ enum Commands {
 
         /// Extra hostname accepted in the Host header besides localhost/127.0.0.1/[::1]
         /// (repeatable or comma-separated), e.g. the compose service name `egm`
-        #[arg(long = "allowed-host", env = "EGM_ALLOWED_HOSTS", value_delimiter = ',', value_name = "HOST")]
+        #[arg(
+            long = "allowed-host",
+            env = "EGM_ALLOWED_HOSTS",
+            value_delimiter = ',',
+            value_name = "HOST"
+        )]
         allowed_hosts: Vec<String>,
+
+        /// Maximum input tokens allowed on `POST /v1/embed` (0 disables the API-level cap up to 8192)
+        #[arg(long, env = "EGM_MAX_EMBED_TOKENS", default_value_t = 1024)]
+        max_embed_tokens: usize,
     },
 
     /// Search an indexed vector store using a semantic query (text, image, or audio)
@@ -211,7 +227,7 @@ enum Commands {
 
         /// PostgreSQL connection URL; when set, uses the pgvector backend instead of the JSON file
         #[cfg(feature = "pgvector")]
-        #[arg(long, env = "PGVECTOR_URL")]
+        #[arg(long, env = "PGVECTOR_URL", hide_env_values = true)]
         db_url: Option<String>,
 
         /// pgvector table name (used with --db-url)
@@ -263,7 +279,7 @@ struct ServiceArgs {
 
     /// PostgreSQL connection URL; when set, uses the pgvector backend instead of the JSON file
     #[cfg(feature = "pgvector")]
-    #[arg(long, env = "PGVECTOR_URL")]
+    #[arg(long, env = "PGVECTOR_URL", hide_env_values = true)]
     db_url: Option<String>,
 
     /// pgvector table name (used with --db-url)
@@ -274,7 +290,13 @@ struct ServiceArgs {
 
 impl ServiceArgs {
     /// 開啟向量儲存庫並組裝 [`McpServer`]（失敗時快速報錯，日誌一律輸出至 `stderr`）。
-    fn build(self, model_dir: &Path, text_only: bool) -> Result<McpServer<ModelEmbedder>> {
+    fn build(
+        self,
+        model_dir: &Path,
+        text_only: bool,
+        intra_threads: Option<usize>,
+        max_embed_tokens: Option<usize>,
+    ) -> Result<McpServer<ModelEmbedder>> {
         let dim = self.dimension.unwrap_or(BASE_EMBEDDING_DIM);
         #[cfg(feature = "pgvector")]
         let store = match self.db_url {
@@ -283,32 +305,47 @@ impl ServiceArgs {
         };
         #[cfg(not(feature = "pgvector"))]
         let store = Store::json_open_any(self.index, dim)?;
+        let store_dim = store.dimension();
         let config = McpConfig::new(
             &self.allow_dirs,
-            EmbedOptions { dimension: self.dimension, batch_size: self.batch_size },
+            EmbedOptions {
+                dimension: Some(store_dim),
+                batch_size: self.batch_size,
+            },
             self.max_file_size,
         )?;
         eprintln!(
             "store: {} ({}-d); indexable folders: {}",
             store.describe(),
-            store.dimension(),
+            store_dim,
             if config.allowed_dirs.is_empty() {
                 "none".to_string()
             } else {
-                config.allowed_dirs.iter().map(|d| d.display().to_string()).collect::<Vec<_>>().join(", ")
+                config
+                    .allowed_dirs
+                    .iter()
+                    .map(|d| d.display().to_string())
+                    .collect::<Vec<_>>()
+                    .join(", ")
             }
         );
         let embedder = if text_only {
             ModelEmbedder::new_text_only(model_dir)
         } else {
             ModelEmbedder::new(model_dir)
-        };
+        }
+        .with_intra_threads(intra_threads)
+        .with_max_embed_tokens(max_embed_tokens);
         Ok(McpServer::new(store, embedder, config))
     }
 }
 
 fn main() -> Result<()> {
     let cli = Cli::parse();
+    let model_opts = ModelOptions {
+        max_length: DEFAULT_MAX_LENGTH,
+        intra_threads: cli.intra_threads,
+    };
 
     eprintln!(
         "{} {}",
@@ -326,7 +363,7 @@ fn main() -> Result<()> {
             dimension,
             json,
         } => {
-            let mut model = EmbeddingGemma::new(&cli.model_dir)?;
+            let mut model = EmbeddingGemma::new_with_options(&cli.model_dir, model_opts)?;
             let start = Instant::now();
 
             let (emb, modality_desc) = if let Some(img_path) = image {
@@ -367,7 +404,7 @@ fn main() -> Result<()> {
             task,
             dimension,
         } => {
-            let mut model = EmbeddingGemma::new(&cli.model_dir)?;
+            let mut model = EmbeddingGemma::new_with_options(&cli.model_dir, model_opts)?;
 
             let start = Instant::now();
             let (emb1, desc1) = encode_item_auto(&mut model, &item1, task, dimension)?;
@@ -375,7 +412,10 @@ fn main() -> Result<()> {
             let score = cosine_similarity(&emb1, &emb2)?;
             let elapsed = start.elapsed();
 
-            println!("\n{}", "── Multimodal Semantic Similarity ──".bold().green());
+            println!(
+                "\n{}",
+                "── Multimodal Semantic Similarity ──".bold().green()
+            );
             println!("  Item 1: {}", desc1.cyan());
             println!("  Item 2: {}", desc2.cyan());
             println!(
@@ -435,7 +475,9 @@ fn main() -> Result<()> {
                 );
             }
 
-            let (root, files) = scan_dir(&dir, max_file_size)?;
+            let scan = scan_dir_checked(&dir, max_file_size)?;
+            let root = scan.root;
+            let files = scan.files;
             let count = |k: SourceKind| files.iter().filter(|f| f.kind == k).count();
             println!(
                 "Scanning {}: {} files ({} text, {} images, {} audio).",
@@ -448,7 +490,10 @@ fn main() -> Result<()> {
 
             // Loaded on the first file that needs embedding, so a no-op sync stays fast.
             let mut model: Option<EmbeddingGemma> = None;
-            let opts = EmbedOptions { dimension, batch_size };
+            let opts = EmbedOptions {
+                dimension,
+                batch_size,
+            };
 
             let pb = ProgressBar::new(files.len() as u64);
             pb.set_style(
@@ -457,18 +502,25 @@ fn main() -> Result<()> {
                     .progress_chars("#>-"),
             );
 
-            let report = sync_sources(
+            let report = sync_sources_checked(
                 &mut store,
                 &root,
                 &files,
+                &scan.unreadable,
+                &scan.skipped,
                 |file| {
                     pb.set_message(
-                        file.path.file_name().unwrap_or_default().to_string_lossy().to_string(),
+                        file.path
+                            .file_name()
+                            .unwrap_or_default()
+                            .to_string_lossy()
+                            .to_string(),
                     );
                     let model = match &mut model {
                         Some(m) => m,
                         None => model.insert(
-                            EmbeddingGemma::new(&cli.model_dir).map_err(EmbedError::Fatal)?,
+                            EmbeddingGemma::new_with_options(&cli.model_dir, model_opts)
+                                .map_err(EmbedError::Fatal)?,
                         ),
                     };
                     Ok(embed_source(model, file, opts)?)
@@ -507,7 +559,7 @@ fn main() -> Result<()> {
 
         Commands::Serve { service } => {
             // stdout carries MCP protocol messages only; everything else goes to stderr.
-            let mut server = service.build(&cli.model_dir, false)?;
+            let mut server = service.build(&cli.model_dir, false, cli.intra_threads, None)?;
             eprintln!("[mcp] serving on stdio");
             let stdin = io::stdin();
             server.run(stdin.lock(), io::stdout().lock())?;
@@ -521,6 +573,7 @@ fn main() -> Result<()> {
             token,
             allow_non_loopback,
             allowed_hosts,
+            max_embed_tokens,
         } => {
             let addr = parse_listen_addr(&listen, allow_non_loopback)?;
             if !addr.ip().is_loopback() {
@@ -533,19 +586,23 @@ fn main() -> Result<()> {
                 Some(t) => (t, false),
                 None => (generate_token()?, true),
             };
+            let max_tokens = (max_embed_tokens > 0).then_some(max_embed_tokens);
             // --embed-only：無狀態純文字模式，啟動時預熱文字模型；
             // 一般模式：透過 ServiceArgs 開啟 JSON / pgvector store，模型等第一次推論才載入。
-            let mut api = if embed_only {
-                let mut embedder = ModelEmbedder::new_text_only(&cli.model_dir);
+            let api = if embed_only {
+                let mut embedder = ModelEmbedder::new_text_only(&cli.model_dir)
+                    .with_intra_threads(cli.intra_threads)
+                    .with_max_embed_tokens(max_tokens);
                 embedder.warmup()?;
                 eprintln!("[api] mode: embed-only (text-only, stateless)");
                 ApiServer::new_embed_only(embedder, &token)?
             } else {
-                ApiServer::new(service.build(&cli.model_dir, text_only)?, &token)?
+                ApiServer::new(
+                    service.build(&cli.model_dir, text_only, cli.intra_threads, max_tokens)?,
+                    &token,
+                )?
             }
             .with_allowed_hosts(&allowed_hosts);
-            let http = tiny_http::Server::http(addr)
-                .map_err(|e| anyhow!("Failed to listen on {addr}: {e}"))?;
             eprintln!("[api] listening on http://{addr}");
             if generated {
                 eprintln!("[api] token (set EGM_API_TOKEN to keep it fixed): {token}");
@@ -560,7 +617,7 @@ fn main() -> Result<()> {
                     "[api] try: curl -s -H \"Authorization: Bearer $TOKEN\" http://{addr}/v1/stats"
                 );
             }
-            api.serve(&http)?;
+            api.serve_addr(addr, ServeConfig::default())?;
         }
 
         Commands::Search {
@@ -598,19 +655,29 @@ fn main() -> Result<()> {
             let keyword_only = mode == SearchMode::Keyword
                 && image.is_none()
                 && audio.is_none()
-                && query.as_deref().is_some_and(|q| !keyword_terms(q).is_empty());
+                && query
+                    .as_deref()
+                    .is_some_and(|q| !keyword_terms(q).is_empty());
 
             let (query_emb, query_desc, effective_mode) = if keyword_only {
                 let q = query.as_deref().unwrap_or_default();
                 (None, format!("Keyword Query: \"{q}\""), SearchMode::Keyword)
             } else {
-                let mut model = EmbeddingGemma::new(&cli.model_dir)?;
+                let mut model = EmbeddingGemma::new_with_options(&cli.model_dir, model_opts)?;
                 if let Some(img_path) = &image {
                     let vec = model.encode_image(img_path, None, Some(store_dim))?;
-                    (Some(vec), format!("Image Query: {}", img_path.display()), SearchMode::Vector)
+                    (
+                        Some(vec),
+                        format!("Image Query: {}", img_path.display()),
+                        SearchMode::Vector,
+                    )
                 } else if let Some(aud_path) = &audio {
                     let vec = model.encode_audio(aud_path, None, Some(store_dim))?;
-                    (Some(vec), format!("Audio Query: {}", aud_path.display()), SearchMode::Vector)
+                    (
+                        Some(vec),
+                        format!("Audio Query: {}", aud_path.display()),
+                        SearchMode::Vector,
+                    )
                 } else if let Some(txt) = &query {
                     let vec = model.encode(txt, TaskType::SearchQuery, Some(store_dim))?;
                     (Some(vec), format!("Text Query: \"{txt}\""), mode)
@@ -621,8 +688,18 @@ fn main() -> Result<()> {
                 }
             };
 
-            let text = if effective_mode == SearchMode::Vector { None } else { query.as_deref() };
-            let hits = hybrid_search(&mut store, text, query_emb.as_deref(), top_k, effective_mode)?;
+            let text = if effective_mode == SearchMode::Vector {
+                None
+            } else {
+                query.as_deref()
+            };
+            let hits = hybrid_search(
+                &mut store,
+                text,
+                query_emb.as_deref(),
+                top_k,
+                effective_mode,
+            )?;
             let elapsed = start.elapsed();
 
             if json {
@@ -633,7 +710,11 @@ fn main() -> Result<()> {
             let terms = text.map(keyword_terms).unwrap_or_default();
             println!("\n{} (took {:?})", query_desc.bold().cyan(), elapsed);
             if !terms.is_empty() {
-                println!("{} {}", "Keyword terms:".dimmed(), terms.join(" · ").dimmed());
+                println!(
+                    "{} {}",
+                    "Keyword terms:".dimmed(),
+                    terms.join(" · ").dimmed()
+                );
             }
             println!();
 
@@ -647,14 +728,18 @@ fn main() -> Result<()> {
         }
 
         Commands::Interactive { dimension } => {
-            let mut model = EmbeddingGemma::new(&cli.model_dir)?;
+            let mut model = EmbeddingGemma::new_with_options(&cli.model_dir, model_opts)?;
             let dim = dimension.unwrap_or(BASE_EMBEDDING_DIM);
             println!(
                 "\n{}",
-                "Entering Interactive Mode. Type text or ':quit' to exit.".bold().cyan()
+                "Entering Interactive Mode. Type text or ':quit' to exit."
+                    .bold()
+                    .cyan()
             );
             println!("Commands:");
-            println!("  :sim <item1> | <item2>     - Compare similarity (supports text, image paths, audio paths)");
+            println!(
+                "  :sim <item1> | <item2>     - Compare similarity (supports text, image paths, audio paths)"
+            );
             println!("  :embed <text>              - Generate embedding for text");
             println!("  :image <path>              - Generate embedding for image file");
             println!("  :audio <path>              - Generate embedding for audio file");
@@ -680,15 +765,24 @@ fn main() -> Result<()> {
                     break;
                 }
 
-                if line.starts_with(":sim ") {
-                    let rest = &line[5..];
+                if let Some(rest) = line.strip_prefix(":sim ") {
                     if let Some((t1, t2)) = rest.split_once('|') {
                         let t1 = t1.trim();
                         let t2 = t2.trim();
                         let start = Instant::now();
                         match (
-                            encode_item_auto(&mut model, t1, TaskType::SentenceSimilarity, Some(dim)),
-                            encode_item_auto(&mut model, t2, TaskType::SentenceSimilarity, Some(dim)),
+                            encode_item_auto(
+                                &mut model,
+                                t1,
+                                TaskType::SentenceSimilarity,
+                                Some(dim),
+                            ),
+                            encode_item_auto(
+                                &mut model,
+                                t2,
+                                TaskType::SentenceSimilarity,
+                                Some(dim),
+                            ),
                         ) {
                             (Ok((e1, desc1)), Ok((e2, desc2))) => {
                                 match cosine_similarity(&e1, &e2) {
@@ -713,8 +807,7 @@ fn main() -> Result<()> {
                     } else {
                         println!("  Format: :sim <item1> | <item2>\n");
                     }
-                } else if line.starts_with(":embed ") {
-                    let rest = &line[7..];
+                } else if let Some(rest) = line.strip_prefix(":embed ") {
                     let start = Instant::now();
                     match model.encode(rest, TaskType::SearchQuery, Some(dim)) {
                         Ok(e) => {
@@ -727,8 +820,7 @@ fn main() -> Result<()> {
                         }
                         Err(e) => println!("  Error generating embedding: {e}\n"),
                     }
-                } else if line.starts_with(":image ") {
-                    let rest = &line[7..];
+                } else if let Some(rest) = line.strip_prefix(":image ") {
                     let start = Instant::now();
                     match model.encode_image(rest, None, Some(dim)) {
                         Ok(e) => {
@@ -741,8 +833,7 @@ fn main() -> Result<()> {
                         }
                         Err(e) => println!("  Error encoding image: {e}\n"),
                     }
-                } else if line.starts_with(":audio ") {
-                    let rest = &line[7..];
+                } else if let Some(rest) = line.strip_prefix(":audio ") {
                     let start = Instant::now();
                     match model.encode_audio(rest, None, Some(dim)) {
                         Ok(e) => {
@@ -773,7 +864,7 @@ fn main() -> Result<()> {
         }
 
         Commands::Benchmark { iterations } => {
-            let mut model = EmbeddingGemma::new(&cli.model_dir)?;
+            let mut model = EmbeddingGemma::new_with_options(&cli.model_dir, model_opts)?;
             let sample_texts = [
                 "What is Matryoshka Representation Learning in embedding models?",
                 "Rust provides memory safety without a garbage collector.",
@@ -821,20 +912,21 @@ fn encode_item_auto(
     dimension: Option<usize>,
 ) -> Result<(Vec<f32>, String)> {
     let p = Path::new(item);
-    if p.exists() && p.is_file() {
-        if let Some(ext) = p.extension().and_then(|s| s.to_str()) {
-            let ext_lower = ext.to_lowercase();
-            match ext_lower.as_str() {
-                "jpg" | "jpeg" | "png" | "webp" | "ppm" | "bmp" | "gif" | "tiff" => {
-                    let emb = model.encode_image(p, None, dimension)?;
-                    return Ok((emb, format!("Image({})", p.display())));
-                }
-                _ if is_audio_path(p) => {
-                    let emb = model.encode_audio(p, None, dimension)?;
-                    return Ok((emb, format!("Audio({})", p.display())));
-                }
-                _ => {}
+    if p.exists()
+        && p.is_file()
+        && let Some(ext) = p.extension().and_then(|s| s.to_str())
+    {
+        let ext_lower = ext.to_lowercase();
+        match ext_lower.as_str() {
+            "jpg" | "jpeg" | "png" | "webp" | "ppm" | "bmp" | "gif" | "tiff" => {
+                let emb = model.encode_image(p, None, dimension)?;
+                return Ok((emb, format!("Image({})", p.display())));
             }
+            _ if is_audio_path(p) => {
+                let emb = model.encode_audio(p, None, dimension)?;
+                return Ok((emb, format!("Audio({})", p.display())));
+            }
+            _ => {}
         }
     }
 
@@ -873,6 +965,10 @@ fn print_hit(rank: usize, hit: &HybridHit, num_terms: usize) {
     }
 
     let preview: String = res.content.chars().take(120).collect();
-    let ellipsis = if res.content.chars().count() > 120 { "..." } else { "" };
+    let ellipsis = if res.content.chars().count() > 120 {
+        "..."
+    } else {
+        ""
+    };
     println!("   {}{ellipsis}\n", preview.replace('\n', " "));
 }

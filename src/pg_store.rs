@@ -18,13 +18,13 @@
 //! （`outcome`、`superseded_by`、`source`、`tsvector('simple')`）與 Go 層評分邏輯，
 //! 因此只把本專案當成無狀態 Embedding 微服務，而不使用本檔的資料表。
 
-use anyhow::{anyhow, Context, Result};
+use anyhow::{Context, Result, anyhow};
 use pgvector::Vector;
 use postgres::{Client, GenericClient, NoTls, Transaction};
 use std::collections::HashMap;
 
-use crate::indexer::{collapse_fingerprints, IndexStore, META_CONTENT_HASH, META_FILE_PATH};
-use crate::search::{min_matched_terms, SearchBackend};
+use crate::indexer::{IndexStore, META_CONTENT_HASH, META_FILE_PATH, collapse_fingerprints};
+use crate::search::{SearchBackend, min_matched_terms};
 use crate::vector_store::{Document, SearchResult};
 
 pub const DEFAULT_TABLE: &str = "embeddings";
@@ -46,7 +46,7 @@ pub struct PgVectorStore {
 }
 
 impl PgVectorStore {
-    /// 連線並確保資料表、HNSW 与 `pg_trgm` 索引存在；若既有資料表維度與指定不符則回傳錯誤。
+    /// 連線並確保資料表、HNSW 與 `pg_trgm` 索引存在；若既有資料表維度與指定不符則回傳錯誤。
     pub fn connect(url: &str, table: &str, dimension: usize) -> Result<Self> {
         Self::setup(url, table, dimension, false)
     }
@@ -66,7 +66,9 @@ impl PgVectorStore {
                 .with_context(|| format!("Failed to drop table \"{table}\""))?;
         }
         tx.batch_execute("CREATE EXTENSION IF NOT EXISTS vector")
-            .context("Failed to enable the pgvector extension (is pgvector installed on the server?)")?;
+            .context(
+                "Failed to enable the pgvector extension (is pgvector installed on the server?)",
+            )?;
         tx.batch_execute("CREATE EXTENSION IF NOT EXISTS pg_trgm")
             .context("Failed to enable the pg_trgm extension (part of PostgreSQL contrib)")?;
 
@@ -94,17 +96,26 @@ impl PgVectorStore {
 
     /// 連線至既有的資料表，並從 `pg_attribute.atttypmod` 自動讀取 `vector(N)` 的維度 `N`。
     pub fn open(url: &str, table: &str) -> Result<Self> {
+        Self::open_if_exists(url, table)?.ok_or_else(|| {
+            anyhow!(
+                "Table \"{table}\" does not exist or has no embedding column. Run `index` first."
+            )
+        })
+    }
+
+    /// 僅在資料表已存在時回傳 `Ok(Some(store))`；資料表不存在回傳 `Ok(None)`，連線或權限錯誤會直接傳回。
+    pub fn open_if_exists(url: &str, table: &str) -> Result<Option<Self>> {
         validate_identifier(table)?;
         let mut client = connect_client(url)?;
-        let dimension = existing_dimension(&mut client, table)?.ok_or_else(|| {
-            anyhow!("Table \"{table}\" does not exist or has no embedding column. Run `index` first.")
-        })?;
+        let Some(dimension) = existing_dimension(&mut client, table)? else {
+            return Ok(None);
+        };
 
-        Ok(Self {
+        Ok(Some(Self {
             client,
             table: table.to_string(),
             dimension,
-        })
+        }))
     }
 
     /// Drop the table (if it exists) and recreate it empty with the given dimension.
@@ -192,7 +203,10 @@ impl PgVectorStore {
         if terms.is_empty() || limit == 0 {
             return Ok(Vec::new());
         }
-        let patterns: Vec<String> = terms.iter().map(|t| format!("%{}%", escape_like(t))).collect();
+        let patterns: Vec<String> = terms
+            .iter()
+            .map(|t| format!("%{}%", escape_like(t)))
+            .collect();
         let min = min_matched_terms(terms.len()) as i64;
         let sql = format!(
             "SELECT d.id, d.title, d.content, d.metadata, m.matched \
@@ -308,8 +322,11 @@ fn upsert_docs(tx: &mut Transaction<'_>, table: &str, docs: Vec<Document>) -> Re
     for doc in docs {
         let metadata = serde_json::to_value(&doc.metadata)?;
         let embedding = Vector::from(doc.embedding);
-        tx.execute(&stmt, &[&doc.id, &doc.title, &doc.content, &metadata, &embedding])
-            .with_context(|| format!("Failed to upsert document \"{}\"", doc.id))?;
+        tx.execute(
+            &stmt,
+            &[&doc.id, &doc.title, &doc.content, &metadata, &embedding],
+        )
+        .with_context(|| format!("Failed to upsert document \"{}\"", doc.id))?;
     }
     Ok(())
 }
@@ -397,7 +414,10 @@ impl IndexStore for PgVectorStore {
         }
         let mut tx = self.client.transaction()?;
         tx.execute(
-            &format!("DELETE FROM \"{}\" WHERE metadata->>'{META_FILE_PATH}' = $1", self.table),
+            &format!(
+                "DELETE FROM \"{}\" WHERE metadata->>'{META_FILE_PATH}' = $1",
+                self.table
+            ),
             &[&source],
         )?;
         upsert_docs(&mut tx, &self.table, docs)?;
@@ -407,7 +427,10 @@ impl IndexStore for PgVectorStore {
 
     fn remove_source(&mut self, source: &str) -> Result<()> {
         self.client.execute(
-            &format!("DELETE FROM \"{}\" WHERE metadata->>'{META_FILE_PATH}' = $1", self.table),
+            &format!(
+                "DELETE FROM \"{}\" WHERE metadata->>'{META_FILE_PATH}' = $1",
+                self.table
+            ),
             &[&source],
         )?;
         Ok(())

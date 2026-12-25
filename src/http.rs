@@ -1,37 +1,51 @@
-//! 本機 REST API（基於同步 `tiny_http`），提供兩套運作模式：
+//! 本機 REST API（基於 `axum` + `hyper` HTTP/1.1 與獨立 OS worker thread），提供兩套運作模式：
 //! - **Full 模式**（預設）：同時暴露筆記 RAG 工具與 `POST /v1/embed`。
 //! - **EmbedOnly 無狀態模式**（`--embed-only`）：僅開放 `GET /health` 與 `POST /v1/embed`，
-//!   不開啟任何向量資料庫，專供 `nstudion-sre-agent` 等外部服務呼叫。
+//!   不開啟任何向量資料庫，適合做為無狀態 Embedding 微服務。
 //!
-//! ## 四層安全防護設計（即使只聽本機也防止瀏覽器惡意請求）
-//! 1. **Loopback 預設綁定**：[`parse_listen_addr`] 預設只允許 `127.0.0.1` / `[::1]`，
+//! ## 安全與可用性防護設計
+//! 1. **Loopback 預設綁定**：`parse_listen_addr` 預設只允許 `127.0.0.1` / `[::1]`，
 //!    除非明確設定 `--allow-non-loopback`（例如跑在容器內）。
-//! 2. **Host Header 白名單**：[`ApiServer::host_allowed`] 檢查 `Host` 必須是 loopback
-//!    或 `--allowed-host`（例如 K8s service 名稱），擋掉 DNS rebinding 攻擊。
-//! 3. **Constant-time Bearer Token**：`/v1/*` 端點一律檢查 `Authorization: Bearer <token>`，
+//! 2. **Host Header 白名單**：所有 `/v1/*` 與未知路由皆檢查 `Host` 必須是 loopback
+//!    或 `--allowed-host`（擋掉 DNS rebinding 攻擊）；`GET /health` 豁免 `Host` 檢查，
+//!    方便 Kubernetes kubelet 直接以 Pod IP 執行探針。
+//! 3. **Constant-time Bearer Token**：`/v1/*` 端點一律在讀取 body 前檢查 `Authorization: Bearer <token>`，
 //!    並先用 `blake3::hash` 雜湊後比對，避免計時側通道（timing side-channel）。
-//! 4. **無 CORS + 1 MB Body 上限**：不回傳任何 CORS header，且讀取超過 1 MB 即回 `413`。
+//! 4. **Pre-body 防護與逾時隔離**：先檢查 `Content-Length` 上限（1 MiB）與 body/header 讀取逾時，
+//!    避免超大宣告長度配置記憶體或慢速連線阻塞；`/health` 直接於 async 層回應，不受推論阻塞。
+//! 5. **獨立 OS Worker Thread**：推論與同步 `postgres` 客戶端皆執行於專用 `std::thread`，
+//!    絕不進入 Tokio runtime，以有界佇列提供背壓（滿載回 `503`）。
+//! 6. **無 CORS + `Cache-Control: no-store`**：不回傳任何 CORS header。
 //!
 //! ## 端點一覽
 //! | Method | Path              | Body                                 | 對應功能         |
 //! |--------|-------------------|--------------------------------------|------------------|
-//! | GET    | `/health`         | –（不需 token，回傳目前 `mode`）     | 健康檢查         |
+//! | GET    | `/health`         | –（不需 token / 豁免 Host，回傳 mode）| 健康檢查         |
 //! | GET    | `/v1/stats`       | –                                    | `index_stats`    |
 //! | POST   | `/v1/embed`       | `{text, task?, title?, dimension?}`  | 純文字向量化     |
 //! | POST   | `/v1/search`      | `{query, top_k?, mode?}`             | `search_notes`   |
 //! | POST   | `/v1/search/file` | `{path, top_k?}`                     | `search_by_file` |
 //! | POST   | `/v1/index`       | `{path?}`                            | `index_folder`   |
 //!
-//! 錯誤回應統一為 `{"error": {"code": "...", "message": "..."}}`（400/401/403/404/405/413/415/500）。
+//! 錯誤回應統一為 `{"error": {"code": "...", "message": "..."}}`。
 
-use anyhow::{anyhow, Context, Result};
-use serde_json::{json, Value};
-use std::io::Read;
+use anyhow::{Context, Result, anyhow};
+use axum::Router;
+use axum::body::to_bytes;
+use axum::extract::{Request, State};
+use axum::http::{HeaderValue, StatusCode, header};
+use axum::response::Response;
+use hyper::server::conn::http1;
+use hyper_util::rt::{TokioIo, TokioTimer};
+use hyper_util::service::TowerToHyperService;
+use serde_json::{Value, json};
 use std::net::SocketAddr;
-use std::time::Instant;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use tokio::sync::{mpsc, oneshot};
 
 use crate::mcp::{Embedder, McpServer, ToolError};
-use crate::model::{BASE_EMBEDDING_DIM, MODEL_ID};
+use crate::model::{BASE_EMBEDDING_DIM, MODEL_ID, TokenLimitExceeded};
 use crate::task::TaskType;
 
 /// 預設監聽位址（僅限本機 loopback）。
@@ -39,7 +53,31 @@ pub const DEFAULT_LISTEN: &str = "127.0.0.1:8787";
 /// 單筆 HTTP 請求 body 最大上限（1 MiB），防止大量 payload 耗盡記憶體。
 pub const MAX_BODY_BYTES: usize = 1024 * 1024;
 
-/// 抽離自 `tiny_http` 的純資料請求結構，讓路由、認證與參數驗證不需啟動 TCP server 即可單元測試。
+/// HTTP 伺服器逾時與佇列背壓設定。
+#[derive(Debug, Clone, Copy)]
+pub struct ServeConfig {
+    /// 等待 HTTP request headers 完成的最大時間。
+    pub header_read_timeout: Duration,
+    /// 等待 HTTP request body 讀取完成的最大時間。
+    pub body_read_timeout: Duration,
+    /// 單筆請求於 worker 佇列排隊＋執行的總逾時上限。
+    pub request_timeout: Duration,
+    /// worker 執行緒前方有界佇列的最大請求數（滿載直接回 `503`）。
+    pub max_queue_depth: usize,
+}
+
+impl Default for ServeConfig {
+    fn default() -> Self {
+        Self {
+            header_read_timeout: Duration::from_secs(10),
+            body_read_timeout: Duration::from_secs(10),
+            request_timeout: Duration::from_secs(120),
+            max_queue_depth: 16,
+        }
+    }
+}
+
+/// 抽離自 HTTP 框架的純資料請求結構，讓路由、認證與參數驗證不需啟動 TCP server 即可單元測試。
 #[derive(Debug, Clone, Copy)]
 pub struct ApiRequest<'a> {
     pub method: &'a str,
@@ -49,6 +87,28 @@ pub struct ApiRequest<'a> {
     pub authorization: Option<&'a str>,
     pub content_type: Option<&'a str>,
     pub body: &'a [u8],
+}
+
+struct OwnedApiRequest {
+    method: String,
+    path: String,
+    host: Option<String>,
+    authorization: Option<String>,
+    content_type: Option<String>,
+    body: Vec<u8>,
+}
+
+impl OwnedApiRequest {
+    fn as_ref(&self) -> ApiRequest<'_> {
+        ApiRequest {
+            method: &self.method,
+            path: &self.path,
+            host: self.host.as_deref(),
+            authorization: self.authorization.as_deref(),
+            content_type: self.content_type.as_deref(),
+            body: &self.body,
+        }
+    }
 }
 
 /// 純資料 HTTP 回應結構（由 [`ApiServer::handle`] 產生）。
@@ -64,7 +124,10 @@ impl ApiResponse {
     }
 
     fn error(status: u16, code: &str, message: impl Into<String>) -> Self {
-        Self { status, body: json!({ "error": { "code": code, "message": message.into() } }) }
+        Self {
+            status,
+            body: json!({ "error": { "code": code, "message": message.into() } }),
+        }
     }
 }
 
@@ -91,10 +154,30 @@ impl<E: Embedder> ApiBackend<E> {
     }
 }
 
+/// 不可變的安全守門員狀態，供 async HTTP 層在讀取 body 前快速驗證請求。
+struct HttpGuardState {
+    mode: &'static str,
+    token_hash: blake3::Hash,
+    allowed_hosts: Vec<String>,
+    body_read_timeout: Duration,
+    request_timeout: Duration,
+    worker_tx: mpsc::Sender<(OwnedApiRequest, oneshot::Sender<ApiResponse>)>,
+}
+
+impl HttpGuardState {
+    fn host_allowed(&self, host: Option<&str>) -> bool {
+        host_allowed_in(&self.allowed_hosts, host)
+    }
+
+    fn authorized(&self, header: Option<&str>) -> bool {
+        authorized_with_hash(&self.token_hash, header)
+    }
+}
+
 /// 包裝 [`McpServer`] 工具組或純無狀態 [`Embedder`] 的 REST API 伺服器。
 pub struct ApiServer<E: Embedder> {
     backend: ApiBackend<E>,
-    /// 以 BLAKE3 儲存 token 雜湊值，比對時天然為固定時間（constant-time）。
+    /// 以 BLAKE3 儲存 token 雜湊值，比對時採固定時間（constant-time）。
     token_hash: blake3::Hash,
     /// 額外允許出現在 `Host` header 的小寫主機名稱（不含 port）。
     allowed_hosts: Vec<String>,
@@ -115,7 +198,11 @@ impl<E: Embedder> ApiServer<E> {
         if token.is_empty() {
             return Err(anyhow!("API token must not be empty"));
         }
-        Ok(Self { backend, token_hash: blake3::hash(token.as_bytes()), allowed_hosts: Vec::new() })
+        Ok(Self {
+            backend,
+            token_hash: blake3::hash(token.as_bytes()),
+            allowed_hosts: Vec::new(),
+        })
     }
 
     /// 註冊額外允許的 `Host` 名稱（不分大小寫、不含 port，例如容器名稱 `egm`）；空字串會被忽略。
@@ -130,42 +217,33 @@ impl<E: Embedder> ApiServer<E> {
 
     /// 檢查 `Host` header 是否為 loopback 或位於白名單內（防 DNS rebinding）。
     fn host_allowed(&self, host: Option<&str>) -> bool {
-        let Some(name) = host.and_then(host_name) else {
-            return false;
-        };
-        is_loopback_name(name) || self.allowed_hosts.iter().any(|h| h.eq_ignore_ascii_case(name))
+        host_allowed_in(&self.allowed_hosts, host)
     }
 
-    /// 純函式請求處理器，依序執行五關檢查：
-    /// `Host 白名單 (403)` → `路由/方法比對 (404/405 或 /health 200)` → `Bearer Auth (401)` →
-    /// `JSON Body 解析 (400/415)` → `派送至 /v1/embed 或對應工具`。
+    /// 純函式請求處理器，依序執行檢查：
+    /// `GET /health (200，豁免 Host 與 Auth)` → `Host 白名單 (403)` → `路由/方法比對 (404/405)` →
+    /// `Bearer Auth (401)` → `JSON Body 解析 (400/415)` → `派送至 /v1/embed 或對應工具`。
     pub fn handle(&mut self, req: &ApiRequest) -> ApiResponse {
-        if !self.host_allowed(req.host) {
-            return ApiResponse::error(403, "forbidden_host", "Host header must be localhost, 127.0.0.1, [::1] or an allowed host");
-        }
         let path = req.path.split('?').next().unwrap_or("");
+        if req.method == "GET" && path == "/health" {
+            return health_response(self.backend.mode_name());
+        }
 
-        let route = match (req.method, path) {
-            ("GET", "/health") => {
-                return ApiResponse::ok(json!({
-                    "status": "ok",
-                    "version": env!("CARGO_PKG_VERSION"),
-                    "mode": self.backend.mode_name(),
-                }));
+        if !self.host_allowed(req.host) {
+            return forbidden_host_response();
+        }
+
+        let route = match match_route(req.method, path) {
+            RouteMatch::Health => return health_response(self.backend.mode_name()),
+            RouteMatch::Valid(r) => r,
+            RouteMatch::MethodNotAllowed => {
+                return method_not_allowed_response(req.method, path);
             }
-            ("POST", "/v1/embed") => ApiRoute::Embed,
-            ("GET", "/v1/stats") => ApiRoute::Tool("index_stats"),
-            ("POST", "/v1/search") => ApiRoute::Tool("search_notes"),
-            ("POST", "/v1/search/file") => ApiRoute::Tool("search_by_file"),
-            ("POST", "/v1/index") => ApiRoute::Tool("index_folder"),
-            (_, "/health" | "/v1/embed" | "/v1/stats" | "/v1/search" | "/v1/search/file" | "/v1/index") => {
-                return ApiResponse::error(405, "method_not_allowed", format!("{} not allowed on {path}", req.method));
-            }
-            _ => return ApiResponse::error(404, "not_found", format!("No route for {path}")),
+            RouteMatch::NotFound => return not_found_response(path),
         };
 
         if !self.authorized(req.authorization) {
-            return ApiResponse::error(401, "unauthorized", "Missing or invalid bearer token");
+            return unauthorized_response();
         }
 
         let args = if req.method == "POST" {
@@ -181,15 +259,24 @@ impl<E: Embedder> ApiServer<E> {
             ApiRoute::Embed => self.handle_embed(&args),
             ApiRoute::Tool(tool) => match &mut self.backend {
                 ApiBackend::Full(service) => match service.run_tool(tool, &args) {
-                    Ok(result) => ApiResponse::ok(result.get("structuredContent").cloned().unwrap_or(Value::Null)),
-                    Err(ToolError::InvalidParams(m)) => ApiResponse::error(400, "invalid_params", m),
+                    Ok(result) => ApiResponse::ok(
+                        result
+                            .get("structuredContent")
+                            .cloned()
+                            .unwrap_or(Value::Null),
+                    ),
+                    Err(ToolError::InvalidParams(m)) => {
+                        ApiResponse::error(400, "invalid_params", m)
+                    }
                     Err(ToolError::NotFound(m)) => ApiResponse::error(404, "not_enabled", m),
                     Err(ToolError::Failed(m)) => ApiResponse::error(500, "tool_failed", m),
                 },
                 ApiBackend::EmbedOnly(_) => ApiResponse::error(
                     404,
                     "not_enabled",
-                    format!("{path} is disabled in embed-only mode; only /health and /v1/embed are active"),
+                    format!(
+                        "{path} is disabled in embed-only mode; only /health and /v1/embed are active"
+                    ),
                 ),
             },
         }
@@ -202,7 +289,11 @@ impl<E: Embedder> ApiServer<E> {
     /// - `title`：僅在 `task == "document"` 時允許傳入非 null 字串（供拼接 `title: ... | text: ...`）
     /// - `dimension`：選填（預設 768，範圍 `1..=768`），指定 MRL 輸出維度
     fn handle_embed(&mut self, args: &Value) -> ApiResponse {
-        let Some(text) = args.get("text").and_then(Value::as_str).filter(|s| !s.trim().is_empty()) else {
+        let Some(text) = args
+            .get("text")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+        else {
             return ApiResponse::error(400, "invalid_params", "text must be a non-empty string");
         };
 
@@ -227,7 +318,9 @@ impl<E: Embedder> ApiServer<E> {
                 }
                 Some(s.as_str())
             }
-            Some(_) => return ApiResponse::error(400, "invalid_params", "title must be a string or null"),
+            Some(_) => {
+                return ApiResponse::error(400, "invalid_params", "title must be a string or null");
+            }
         };
 
         let dimension = match args.get("dimension") {
@@ -244,7 +337,11 @@ impl<E: Embedder> ApiServer<E> {
             },
         };
 
-        match self.backend.embedder_mut().embed_text(text, task, title, dimension) {
+        match self
+            .backend
+            .embedder_mut()
+            .embed_text(text, task, title, dimension)
+        {
             Ok(embedding) => {
                 let dim = embedding.len();
                 ApiResponse::ok(json!({
@@ -253,83 +350,386 @@ impl<E: Embedder> ApiServer<E> {
                     "model": MODEL_ID,
                 }))
             }
+            Err(e) if e.downcast_ref::<TokenLimitExceeded>().is_some() => {
+                ApiResponse::error(400, "token_limit_exceeded", format!("{e}"))
+            }
             Err(e) => ApiResponse::error(500, "embed_failed", format!("{e:#}")),
         }
     }
 
     /// 驗證 `Authorization: Bearer <token>`（scheme 不分大小寫，雜湊後做固定時間比對）。
     fn authorized(&self, header: Option<&str>) -> bool {
-        let Some(token) = header.and_then(|h| {
-            let (scheme, value) = h.trim().split_once(' ')?;
-            scheme.eq_ignore_ascii_case("bearer").then_some(value.trim())
-        }) else {
-            return false;
-        };
-        // blake3::Hash::eq 內部採 constant-time 比對。
-        blake3::hash(token.as_bytes()) == self.token_hash
+        authorized_with_hash(&self.token_hash, header)
     }
 
-    /// 阻塞迴圈：從 `tiny_http::Server` 依序逐筆處理請求（因 ONNX Session 為 `&mut self` 循序執行）。
-    pub fn serve(&mut self, server: &tiny_http::Server) -> Result<()> {
-        for mut request in server.incoming_requests() {
-            let started = Instant::now();
-            let header = |name: &str| {
-                request
-                    .headers()
-                    .iter()
-                    .find(|h| h.field.as_str().as_str().eq_ignore_ascii_case(name))
-                    .map(|h| h.value.as_str().to_string())
-            };
-            let host = header("Host");
-            let authorization = header("Authorization");
-            let content_type = header("Content-Type");
-            let method = request.method().as_str().to_string();
-            let path = request.url().to_string();
+    /// 綁定 `addr` 並啟動 HTTP/1.1 伺服器（阻塞至行程結束）。
+    pub fn serve_addr(self, addr: SocketAddr, config: ServeConfig) -> Result<()>
+    where
+        E: Send + 'static,
+    {
+        let listener = std::net::TcpListener::bind(addr)
+            .with_context(|| format!("Failed to listen on {addr}"))?;
+        let (_tx, rx) = oneshot::channel();
+        self.serve_listener(listener, config, rx)
+    }
 
-            let mut body = Vec::new();
-            let read = request
-                .as_reader()
-                .take(MAX_BODY_BYTES as u64 + 1)
-                .read_to_end(&mut body);
-            let response = match read {
-                Err(e) => ApiResponse::error(400, "bad_request", format!("Failed to read body: {e}")),
-                Ok(_) if body.len() > MAX_BODY_BYTES => {
-                    ApiResponse::error(413, "payload_too_large", format!("Body exceeds {MAX_BODY_BYTES} bytes"))
+    /// 使用既有的 `std::net::TcpListener` 啟動 `axum` 伺服器，支援優雅關閉訊號。
+    ///
+    /// 推論與資料庫操作會移交至獨立 OS worker thread（不在 Tokio runtime 內執行），
+    /// 確保同步 `postgres` 客戶端安全且 `GET /health` 永不被推論阻塞。
+    pub fn serve_listener(
+        mut self,
+        listener: std::net::TcpListener,
+        config: ServeConfig,
+        mut shutdown: oneshot::Receiver<()>,
+    ) -> Result<()>
+    where
+        E: Send + 'static,
+    {
+        listener
+            .set_nonblocking(true)
+            .context("Failed to set TCP listener non-blocking")?;
+
+        let mode = self.backend.mode_name();
+        let token_hash = self.token_hash;
+        let allowed_hosts = self.allowed_hosts.clone();
+        let queue_depth = config.max_queue_depth.max(1);
+        let (worker_tx, mut worker_rx) =
+            mpsc::channel::<(OwnedApiRequest, oneshot::Sender<ApiResponse>)>(queue_depth);
+
+        // 專用原生 OS 執行緒：同步 postgres 客戶端絕不進入 Tokio runtime。
+        let worker = std::thread::Builder::new()
+            .name("egm-worker".to_string())
+            .spawn(move || {
+                while let Some((req, reply)) = worker_rx.blocking_recv() {
+                    if reply.is_closed() {
+                        continue;
+                    }
+                    let resp = self.handle(&req.as_ref());
+                    let _ = reply.send(resp);
                 }
-                Ok(_) => self.handle(&ApiRequest {
-                    method: &method,
-                    path: &path,
-                    host: host.as_deref(),
-                    authorization: authorization.as_deref(),
-                    content_type: content_type.as_deref(),
-                    body: &body,
-                }),
-            };
+            })
+            .context("Failed to spawn inference worker thread")?;
 
-            let status = response.status;
-            let mut http = tiny_http::Response::from_string(response.body.to_string())
-                .with_status_code(status)
-                .with_header(header_line("Content-Type", "application/json; charset=utf-8"))
-                .with_header(header_line("Cache-Control", "no-store"));
-            if status == 401 {
-                http = http.with_header(header_line("WWW-Authenticate", "Bearer"));
+        let state = Arc::new(HttpGuardState {
+            mode,
+            token_hash,
+            allowed_hosts,
+            body_read_timeout: config.body_read_timeout,
+            request_timeout: config.request_timeout,
+            worker_tx,
+        });
+
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .context("Failed to build Tokio HTTP runtime")?;
+
+        let serve_result = runtime.block_on(async move {
+            let listener = tokio::net::TcpListener::from_std(listener)
+                .context("Failed to convert TCP listener to Tokio")?;
+            let app = Router::new().fallback(handle_http).with_state(state);
+
+            loop {
+                tokio::select! {
+                    _ = &mut shutdown => break,
+                    accepted = listener.accept() => {
+                        let (stream, _peer) = match accepted {
+                            Ok(pair) => pair,
+                            Err(e) => {
+                                eprintln!("[api] accept failed: {e}");
+                                continue;
+                            }
+                        };
+                        let svc = TowerToHyperService::new(app.clone());
+                        let header_timeout = config.header_read_timeout;
+                        tokio::spawn(async move {
+                            let io = TokioIo::new(stream);
+                            let mut builder = http1::Builder::new();
+                            builder
+                                .timer(TokioTimer::new())
+                                .header_read_timeout(header_timeout);
+                            if let Err(e) = builder.serve_connection(io, svc).await {
+                                let msg = e.to_string();
+                                if !msg.contains("connection closed before message completed") {
+                                    eprintln!("[api] connection error: {msg}");
+                                }
+                            }
+                        });
+                    }
+                }
             }
-            if let Err(e) = request.respond(http) {
-                eprintln!("[api] failed to send response: {e}");
-            }
-            eprintln!("[api] {method} {path} -> {status} ({:.0?})", started.elapsed());
-        }
-        Ok(())
+            Ok::<(), anyhow::Error>(())
+        });
+
+        drop(runtime);
+        let _ = worker.join();
+        serve_result
     }
 }
 
-fn header_line(name: &str, value: &str) -> tiny_http::Header {
-    tiny_http::Header::from_bytes(name.as_bytes(), value.as_bytes()).expect("static header is valid")
+async fn handle_http(State(state): State<Arc<HttpGuardState>>, req: Request) -> Response {
+    let started = Instant::now();
+    let method = req.method().as_str().to_string();
+    let uri_path = req.uri().path().to_string();
+    let full_path = req
+        .uri()
+        .path_and_query()
+        .map(|pq| pq.as_str().to_string())
+        .unwrap_or_else(|| uri_path.clone());
+
+    let host = req
+        .headers()
+        .get(header::HOST)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
+    let authorization = req
+        .headers()
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
+    let content_type = req
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
+    let content_length = req
+        .headers()
+        .get(header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
+
+    // 1. /health 永遠在 async 層直接回應：豁免 Host（支援 kubelet Pod IP 探針）且不被推論阻塞；
+    //    若 worker 執行緒已退出（例如 panic），回傳 503 讓 K8s 探針重啟 Pod。
+    let resp = if method == "GET" && uri_path == "/health" {
+        if state.worker_tx.is_closed() {
+            ApiResponse::error(503, "worker_unavailable", "Inference worker stopped")
+        } else {
+            health_response(state.mode)
+        }
+    } else if !state.host_allowed(host.as_deref()) {
+        // 2. Host 白名單（讀取 body 之前）
+        forbidden_host_response()
+    } else {
+        // 3. 路由與方法檢查（讀取 body 之前）
+        match match_route(&method, &uri_path) {
+            RouteMatch::Health => health_response(state.mode),
+            RouteMatch::MethodNotAllowed => method_not_allowed_response(&method, &uri_path),
+            RouteMatch::NotFound => not_found_response(&uri_path),
+            RouteMatch::Valid(_) => {
+                // 4. Bearer token 驗證（讀取 body 之前）
+                if !state.authorized(authorization.as_deref()) {
+                    unauthorized_response()
+                } else {
+                    dispatch_authorized(
+                        &state,
+                        &method,
+                        &full_path,
+                        host,
+                        authorization,
+                        content_type,
+                        content_length,
+                        req,
+                    )
+                    .await
+                }
+            }
+        }
+    };
+
+    let status = resp.status;
+    eprintln!(
+        "[api] {method} {uri_path} -> {status} ({:.0?})",
+        started.elapsed()
+    );
+    into_axum_response(resp)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn dispatch_authorized(
+    state: &Arc<HttpGuardState>,
+    method: &str,
+    full_path: &str,
+    host: Option<String>,
+    authorization: Option<String>,
+    content_type: Option<String>,
+    content_length: Option<String>,
+    req: Request,
+) -> ApiResponse {
+    // 5. 先檢查宣告的 Content-Length，超大請求立刻回 413，絕不配置或讀取 body。
+    if let Some(raw_len) = content_length.as_deref() {
+        match raw_len.trim().parse::<usize>() {
+            Ok(len) if len <= MAX_BODY_BYTES => {}
+            _ => {
+                return ApiResponse::error(
+                    413,
+                    "payload_too_large",
+                    format!("Body exceeds {MAX_BODY_BYTES} bytes"),
+                );
+            }
+        }
+    }
+
+    // 6. 僅對 POST 讀取 body，並套用嚴格逾時與上限。
+    let body = if method == "POST" {
+        match tokio::time::timeout(
+            state.body_read_timeout,
+            to_bytes(req.into_body(), MAX_BODY_BYTES),
+        )
+        .await
+        {
+            Err(_) => {
+                return ApiResponse::error(
+                    408,
+                    "request_timeout",
+                    "Timed out reading request body",
+                );
+            }
+            Ok(Ok(bytes)) => bytes.to_vec(),
+            Ok(Err(e)) => {
+                let msg = e.to_string();
+                if msg.to_ascii_lowercase().contains("length limit exceeded") {
+                    return ApiResponse::error(
+                        413,
+                        "payload_too_large",
+                        format!("Body exceeds {MAX_BODY_BYTES} bytes"),
+                    );
+                }
+                return ApiResponse::error(
+                    400,
+                    "bad_request",
+                    format!("Failed to read body: {msg}"),
+                );
+            }
+        }
+    } else {
+        Vec::new()
+    };
+
+    // 7. 派送至獨立 OS worker thread（有界佇列背壓）。
+    let (reply_tx, reply_rx) = oneshot::channel();
+    let owned = OwnedApiRequest {
+        method: method.to_string(),
+        path: full_path.to_string(),
+        host,
+        authorization,
+        content_type,
+        body,
+    };
+    if let Err(err) = state.worker_tx.try_send((owned, reply_tx)) {
+        return match err {
+            mpsc::error::TrySendError::Full(_) => {
+                ApiResponse::error(503, "service_unavailable", "Worker queue is full")
+            }
+            mpsc::error::TrySendError::Closed(_) => {
+                ApiResponse::error(500, "worker_unavailable", "Inference worker stopped")
+            }
+        };
+    }
+
+    // 8. 等待 worker 回應並套用請求總逾時。
+    match tokio::time::timeout(state.request_timeout, reply_rx).await {
+        Err(_) => ApiResponse::error(504, "gateway_timeout", "Request timed out"),
+        Ok(Ok(resp)) => resp,
+        Ok(Err(_)) => ApiResponse::error(500, "worker_unavailable", "Inference worker closed"),
+    }
+}
+
+fn into_axum_response(resp: ApiResponse) -> Response {
+    let status = StatusCode::from_u16(resp.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+    let mut http = Response::builder()
+        .status(status)
+        .header(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("application/json; charset=utf-8"),
+        )
+        .header(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    if status == StatusCode::UNAUTHORIZED {
+        http = http.header(header::WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"));
+    }
+    http.body(axum::body::Body::from(resp.body.to_string()))
+        .expect("static HTTP response is valid")
+}
+
+fn health_response(mode: &str) -> ApiResponse {
+    ApiResponse::ok(json!({
+        "status": "ok",
+        "version": env!("CARGO_PKG_VERSION"),
+        "mode": mode,
+    }))
+}
+
+fn forbidden_host_response() -> ApiResponse {
+    ApiResponse::error(
+        403,
+        "forbidden_host",
+        "Host header must be localhost, 127.0.0.1, [::1] or an allowed host",
+    )
+}
+
+fn unauthorized_response() -> ApiResponse {
+    ApiResponse::error(401, "unauthorized", "Missing or invalid bearer token")
+}
+
+fn method_not_allowed_response(method: &str, path: &str) -> ApiResponse {
+    ApiResponse::error(
+        405,
+        "method_not_allowed",
+        format!("{method} not allowed on {path}"),
+    )
+}
+
+fn not_found_response(path: &str) -> ApiResponse {
+    ApiResponse::error(404, "not_found", format!("No route for {path}"))
 }
 
 enum ApiRoute {
     Embed,
     Tool(&'static str),
+}
+
+enum RouteMatch {
+    Health,
+    Valid(ApiRoute),
+    MethodNotAllowed,
+    NotFound,
+}
+
+fn match_route(method: &str, path: &str) -> RouteMatch {
+    match (method, path) {
+        ("GET", "/health") => RouteMatch::Health,
+        ("POST", "/v1/embed") => RouteMatch::Valid(ApiRoute::Embed),
+        ("GET", "/v1/stats") => RouteMatch::Valid(ApiRoute::Tool("index_stats")),
+        ("POST", "/v1/search") => RouteMatch::Valid(ApiRoute::Tool("search_notes")),
+        ("POST", "/v1/search/file") => RouteMatch::Valid(ApiRoute::Tool("search_by_file")),
+        ("POST", "/v1/index") => RouteMatch::Valid(ApiRoute::Tool("index_folder")),
+        (
+            _,
+            "/health" | "/v1/embed" | "/v1/stats" | "/v1/search" | "/v1/search/file" | "/v1/index",
+        ) => RouteMatch::MethodNotAllowed,
+        _ => RouteMatch::NotFound,
+    }
+}
+
+fn host_allowed_in(allowed_hosts: &[String], host: Option<&str>) -> bool {
+    let Some(name) = host.and_then(host_name) else {
+        return false;
+    };
+    is_loopback_name(name) || allowed_hosts.iter().any(|h| h.eq_ignore_ascii_case(name))
+}
+
+fn authorized_with_hash(token_hash: &blake3::Hash, header: Option<&str>) -> bool {
+    let Some(token) = header.and_then(|h| {
+        let (scheme, value) = h.trim().split_once(' ')?;
+        scheme
+            .eq_ignore_ascii_case("bearer")
+            .then_some(value.trim())
+    }) else {
+        return false;
+    };
+    // blake3::Hash::eq 內部採 constant-time 比對。
+    blake3::hash(token.as_bytes()) == *token_hash
 }
 
 /// POST body 必須為 JSON 物件（若完全空白則視為 `{}`，供如 `/v1/index` 省略參數使用）。
@@ -342,12 +742,24 @@ fn parse_json_body(req: &ApiRequest) -> Result<Value, ApiResponse> {
         .and_then(|ct| ct.split(';').next())
         .is_some_and(|ct| ct.trim().eq_ignore_ascii_case("application/json"));
     if !is_json {
-        return Err(ApiResponse::error(415, "unsupported_media_type", "Content-Type must be application/json"));
+        return Err(ApiResponse::error(
+            415,
+            "unsupported_media_type",
+            "Content-Type must be application/json",
+        ));
     }
     match serde_json::from_slice::<Value>(req.body) {
         Ok(v @ Value::Object(_)) => Ok(v),
-        Ok(_) => Err(ApiResponse::error(400, "invalid_json", "Body must be a JSON object")),
-        Err(e) => Err(ApiResponse::error(400, "invalid_json", format!("Invalid JSON: {e}"))),
+        Ok(_) => Err(ApiResponse::error(
+            400,
+            "invalid_json",
+            "Body must be a JSON object",
+        )),
+        Err(e) => Err(ApiResponse::error(
+            400,
+            "invalid_json",
+            format!("Invalid JSON: {e}"),
+        )),
     }
 }
 
@@ -359,7 +771,9 @@ pub fn host_name(host: &str) -> Option<&str> {
         return (tail.is_empty() || tail.starts_with(':')).then_some(inner);
     }
     match host.rsplit_once(':') {
-        Some((name, port)) if !port.is_empty() && port.chars().all(|c| c.is_ascii_digit()) => Some(name),
+        Some((name, port)) if !port.is_empty() && port.chars().all(|c| c.is_ascii_digit()) => {
+            Some(name)
+        }
         Some(_) => None,
         None => (!host.is_empty()).then_some(host),
     }
@@ -376,9 +790,9 @@ pub fn host_is_loopback(host: &str) -> bool {
 
 /// 解析監聽 `SocketAddr`；除非 `allow_non_loopback` 為 true，否則拒絕非 loopback IP。
 pub fn parse_listen_addr(listen: &str, allow_non_loopback: bool) -> Result<SocketAddr> {
-    let addr: SocketAddr = listen
-        .parse()
-        .with_context(|| format!("Invalid listen address {listen:?}; expected e.g. {DEFAULT_LISTEN}"))?;
+    let addr: SocketAddr = listen.parse().with_context(|| {
+        format!("Invalid listen address {listen:?}; expected e.g. {DEFAULT_LISTEN}")
+    })?;
     if !addr.ip().is_loopback() && !allow_non_loopback {
         return Err(anyhow!(
             "Refusing to listen on {addr}: the REST API is loopback-only (use 127.0.0.1 or [::1]), \
@@ -393,11 +807,9 @@ pub fn parse_loopback_addr(listen: &str) -> Result<SocketAddr> {
     parse_listen_addr(listen, false)
 }
 
-/// 從作業系統 `/dev/urandom` 讀取 256-bit 隨機位元組並轉成 64 字元 hex token。
+/// 使用跨平台作業系統 CSPRNG（`getrandom`）產生 256-bit、64 字元 hex token。
 pub fn generate_token() -> Result<String> {
     let mut bytes = [0u8; 32];
-    std::fs::File::open("/dev/urandom")
-        .and_then(|mut f| f.read_exact(&mut bytes))
-        .context("Failed to read random bytes from /dev/urandom")?;
+    getrandom::fill(&mut bytes).map_err(|e| anyhow!("Failed to generate random token: {e}"))?;
     Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
 }

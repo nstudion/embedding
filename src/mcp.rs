@@ -1,33 +1,32 @@
-//! MCP (Model Context Protocol) stdio 伺服器，以及跨模組共用的 [`Embedder`] 抽象層。
+//! MCP (Model Context Protocol) stdio 伺服器，以及跨模組共用的 `Embedder` 抽象層。
 //!
 //! ## 為什麼是同步實作（不用 tokio）？
 //! 本專案底層使用的同步 `postgres` crate 若在 async runtime 內執行會 panic，
 //! 且 ONNX Runtime `Session::run` 本身需要 `&mut self` 循序推論，因此採純同步
 //! 「一行一 JSON-RPC 2.0」設計；`stdout` 只寫協定訊息，所有日誌一律寫到 `stderr`。
 //!
-//! ## 在導讀中的定位
-//! - 若你只看 `nstudion-sre-agent` 熱路徑：先看本檔前 120 行的 [`Embedder`] 與 [`ModelEmbedder`]
-//!   （包含 `new_text_only`、`warmup`、`embed_text`）。
-//! - 若你想了解筆記助理 MCP 工具：往下看 [`McpServer`] 提供的四個工具
-//!   `search_notes`、`index_stats`、`search_by_file`、`index_folder`（後兩者受 `--allow-dir` 沙盒保護）。
+//! ## 模組構成
+//! - `Embedder` / `ModelEmbedder`：可注入 Fake 測試的推論抽象層（支援 `new_text_only`、`warmup`、`embed_text`）。
+//! - `McpServer`：提供 `search_notes`、`index_stats`、`search_by_file`、`index_folder`（後兩者受 `--allow-dir` 沙盒保護）。
 
-use anyhow::{anyhow, Context, Result};
-use serde_json::{json, Value};
+use anyhow::{Context, Result, anyhow};
+use serde_json::{Value, json};
 use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
 
 use crate::audio::is_audio_path;
 use crate::indexer::{
-    embed_source, scan_dir, sync_sources, EmbedError, EmbedOptions, Embedded, IndexStore,
-    SourceFile, IMAGE_EXTENSIONS,
+    EmbedError, EmbedOptions, Embedded, IMAGE_EXTENSIONS, IndexStore, SourceFile, embed_source,
+    scan_dir_checked, sync_sources_checked,
 };
-use crate::model::EmbeddingGemma;
-use crate::search::{hybrid_search, keyword_terms, HybridHit, SearchMode};
+use crate::model::{DEFAULT_MAX_LENGTH, EmbeddingGemma, ModelOptions};
+use crate::search::{HybridHit, SearchMode, hybrid_search, keyword_terms};
 use crate::store::Store;
 use crate::task::TaskType;
 
 /// 本 server 支援的 MCP 協定版本清單（由新到舊）。
-pub const SUPPORTED_PROTOCOL_VERSIONS: &[&str] = &["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
+pub const SUPPORTED_PROTOCOL_VERSIONS: &[&str] =
+    &["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
 pub const SERVER_NAME: &str = "embedding-gemma-2";
 pub const MAX_TOP_K: usize = 50;
 pub const DEFAULT_TOP_K: usize = 5;
@@ -58,7 +57,11 @@ pub trait Embedder {
     /// 將圖片或音訊檔案編碼為查詢向量。
     fn embed_file(&mut self, path: &Path, dimension: usize) -> Result<Vec<f32>>;
     /// 將索引掃描到的單一來源檔案切塊並向量化。
-    fn embed_source(&mut self, file: &SourceFile, opts: EmbedOptions) -> Result<Embedded, EmbedError>;
+    fn embed_source(
+        &mut self,
+        file: &SourceFile,
+        opts: EmbedOptions,
+    ) -> Result<Embedded, EmbedError>;
 }
 
 /// 由 [`EmbeddingGemma`] 實作的預設推論器，支援延遲載入（lazy load）與啟動預熱（[`Self::warmup`]）。
@@ -68,18 +71,44 @@ pub trait Embedder {
 pub struct ModelEmbedder {
     model_dir: PathBuf,
     text_only: bool,
+    intra_threads: Option<usize>,
+    max_embed_tokens: Option<usize>,
     model: Option<EmbeddingGemma>,
 }
 
 impl ModelEmbedder {
     /// 建立完整多模態推論器（首次推論時才載入模型）。
     pub fn new(model_dir: impl Into<PathBuf>) -> Self {
-        Self { model_dir: model_dir.into(), text_only: false, model: None }
+        Self {
+            model_dir: model_dir.into(),
+            text_only: false,
+            intra_threads: None,
+            max_embed_tokens: None,
+            model: None,
+        }
     }
 
     /// 建立純文字推論器：只載入文字骨幹，跳過視覺與音訊編碼器。
     pub fn new_text_only(model_dir: impl Into<PathBuf>) -> Self {
-        Self { model_dir: model_dir.into(), text_only: true, model: None }
+        Self {
+            model_dir: model_dir.into(),
+            text_only: true,
+            intra_threads: None,
+            max_embed_tokens: None,
+            model: None,
+        }
+    }
+
+    /// 設定 ONNX Runtime intra-op 執行緒數（需在模型載入前呼叫）。
+    pub fn with_intra_threads(mut self, intra_threads: Option<usize>) -> Self {
+        self.intra_threads = intra_threads;
+        self
+    }
+
+    /// 設定 `embed_text` 的最大輸入 token 數上限（超出會回傳 `TokenLimitExceeded`）。
+    pub fn with_max_embed_tokens(mut self, max_embed_tokens: Option<usize>) -> Self {
+        self.max_embed_tokens = max_embed_tokens;
+        self
     }
 
     /// 於啟動時強制預先載入模型，避免模型缺失或損毀時 `/health` 假陽性通過。
@@ -94,10 +123,14 @@ impl ModelEmbedder {
                 if self.text_only { "text-only " } else { "" },
                 self.model_dir.display()
             );
+            let opts = ModelOptions {
+                max_length: DEFAULT_MAX_LENGTH,
+                intra_threads: self.intra_threads,
+            };
             let loaded = if self.text_only {
-                EmbeddingGemma::new_text_only(&self.model_dir)?
+                EmbeddingGemma::new_text_only_with_options(&self.model_dir, opts)?
             } else {
-                EmbeddingGemma::new(&self.model_dir)?
+                EmbeddingGemma::new_with_options(&self.model_dir, opts)?
             };
             self.model = Some(loaded);
         }
@@ -107,7 +140,8 @@ impl ModelEmbedder {
 
 impl Embedder for ModelEmbedder {
     fn embed_query(&mut self, text: &str, dimension: usize) -> Result<Vec<f32>> {
-        self.model()?.encode(text, TaskType::SearchQuery, Some(dimension))
+        self.model()?
+            .encode(text, TaskType::SearchQuery, Some(dimension))
     }
 
     fn embed_text(
@@ -117,11 +151,9 @@ impl Embedder for ModelEmbedder {
         title: Option<&str>,
         dimension: usize,
     ) -> Result<Vec<f32>> {
+        let max_tokens = self.max_embed_tokens;
         let model = self.model()?;
-        match task {
-            TaskType::Document => model.encode_document(title, text, Some(dimension)),
-            other => model.encode(text, other, Some(dimension)),
-        }
+        model.encode_text_with_limit(text, task, title, Some(dimension), max_tokens)
     }
 
     fn embed_file(&mut self, path: &Path, dimension: usize) -> Result<Vec<f32>> {
@@ -133,7 +165,11 @@ impl Embedder for ModelEmbedder {
         }
     }
 
-    fn embed_source(&mut self, file: &SourceFile, opts: EmbedOptions) -> Result<Embedded, EmbedError> {
+    fn embed_source(
+        &mut self,
+        file: &SourceFile,
+        opts: EmbedOptions,
+    ) -> Result<Embedded, EmbedError> {
         let model = self.model().map_err(EmbedError::Fatal)?;
         Ok(embed_source(model, file, opts)?)
     }
@@ -163,7 +199,11 @@ impl McpConfig {
                 Ok(c)
             })
             .collect::<Result<_>>()?;
-        Ok(Self { allowed_dirs, embed_options, max_text_bytes })
+        Ok(Self {
+            allowed_dirs,
+            embed_options,
+            max_text_bytes,
+        })
     }
 }
 
@@ -195,7 +235,11 @@ pub struct McpServer<E: Embedder> {
 
 impl<E: Embedder> McpServer<E> {
     pub fn new(store: Store, embedder: E, config: McpConfig) -> Self {
-        Self { store, embedder, config }
+        Self {
+            store,
+            embedder,
+            config,
+        }
     }
 
     pub fn embedder(&self) -> &E {
@@ -225,12 +269,18 @@ impl<E: Embedder> McpServer<E> {
     pub fn handle_line(&mut self, line: &str) -> Option<Value> {
         match serde_json::from_str::<Value>(line) {
             Ok(Value::Array(batch)) => {
-                let responses: Vec<Value> =
-                    batch.iter().filter_map(|m| self.handle_message(m)).collect();
+                let responses: Vec<Value> = batch
+                    .iter()
+                    .filter_map(|m| self.handle_message(m))
+                    .collect();
                 (!responses.is_empty()).then_some(Value::Array(responses))
             }
             Ok(msg) => self.handle_message(&msg),
-            Err(e) => Some(error_response(Value::Null, PARSE_ERROR, &format!("Parse error: {e}"))),
+            Err(e) => Some(error_response(
+                Value::Null,
+                PARSE_ERROR,
+                &format!("Parse error: {e}"),
+            )),
         }
     }
 
@@ -317,7 +367,12 @@ impl<E: Embedder> McpServer<E> {
             }),
         ];
         if !self.config.allowed_dirs.is_empty() {
-            let dirs: Vec<String> = self.config.allowed_dirs.iter().map(|d| d.display().to_string()).collect();
+            let dirs: Vec<String> = self
+                .config
+                .allowed_dirs
+                .iter()
+                .map(|d| d.display().to_string())
+                .collect();
             tools.push(json!({
                 "name": "search_by_file",
                 "title": "Search notes by image or audio",
@@ -373,14 +428,19 @@ impl<E: Embedder> McpServer<E> {
     }
 
     fn call_tool(&mut self, params: &Value) -> Result<Value, (i64, String)> {
-        let name = params
-            .get("name")
-            .and_then(Value::as_str)
-            .ok_or((INVALID_PARAMS, "tools/call requires a tool name".to_string()))?;
-        let args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
+        let name = params.get("name").and_then(Value::as_str).ok_or((
+            INVALID_PARAMS,
+            "tools/call requires a tool name".to_string(),
+        ))?;
+        let args = params
+            .get("arguments")
+            .cloned()
+            .unwrap_or_else(|| json!({}));
         match self.run_tool(name, &args) {
             Ok(result) => Ok(result),
-            Err(ToolError::InvalidParams(msg) | ToolError::NotFound(msg)) => Err((INVALID_PARAMS, msg)),
+            Err(ToolError::InvalidParams(msg) | ToolError::NotFound(msg)) => {
+                Err((INVALID_PARAMS, msg))
+            }
             Err(ToolError::Failed(msg)) => Ok(json!({
                 "content": [{ "type": "text", "text": format!("Error: {msg}") }],
                 "isError": true
@@ -403,7 +463,7 @@ impl<E: Embedder> McpServer<E> {
             Some(other) => {
                 return Err(ToolError::InvalidParams(format!(
                     "'mode' must be hybrid, vector or keyword, got {other:?}"
-                )))
+                )));
             }
         };
 
@@ -415,16 +475,33 @@ impl<E: Embedder> McpServer<E> {
         } else {
             Some(self.embedder.embed_query(query, self.store.dimension())?)
         };
-        let hits = hybrid_search(&mut self.store, Some(query), query_vec.as_deref(), top_k, mode)?;
-        Ok(results_response(&format!("Results for \"{query}\""), &hits, terms.len()))
+        let hits = hybrid_search(
+            &mut self.store,
+            Some(query),
+            query_vec.as_deref(),
+            top_k,
+            mode,
+        )?;
+        Ok(results_response(
+            &format!("Results for \"{query}\""),
+            &hits,
+            terms.len(),
+        ))
     }
 
     fn tool_search_by_file(&mut self, args: &Value) -> Result<Value, ToolError> {
         let path = self.allowed_path(args, "path")?;
         if !path.is_file() {
-            return Err(ToolError::InvalidParams(format!("{} is not a file", path.display())));
+            return Err(ToolError::InvalidParams(format!(
+                "{} is not a file",
+                path.display()
+            )));
         }
-        let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+        let ext = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
         if !is_audio_path(&path) && !IMAGE_EXTENSIONS.contains(&ext.as_str()) {
             return Err(ToolError::InvalidParams(format!(
                 "{} is not a supported image or audio file",
@@ -434,8 +511,18 @@ impl<E: Embedder> McpServer<E> {
         let top_k = parse_top_k(args)?;
         self.store.refresh()?;
         let query_vec = self.embedder.embed_file(&path, self.store.dimension())?;
-        let hits = hybrid_search(&mut self.store, None, Some(&query_vec), top_k, SearchMode::Vector)?;
-        Ok(results_response(&format!("Results for file {}", path.display()), &hits, 0))
+        let hits = hybrid_search(
+            &mut self.store,
+            None,
+            Some(&query_vec),
+            top_k,
+            SearchMode::Vector,
+        )?;
+        Ok(results_response(
+            &format!("Results for file {}", path.display()),
+            &hits,
+            0,
+        ))
     }
 
     fn tool_index_folder(&mut self, args: &Value) -> Result<Value, ToolError> {
@@ -445,14 +532,26 @@ impl<E: Embedder> McpServer<E> {
             self.config.allowed_dirs[0].clone()
         };
         if !dir.is_dir() {
-            return Err(ToolError::InvalidParams(format!("{} is not a directory", dir.display())));
+            return Err(ToolError::InvalidParams(format!(
+                "{} is not a directory",
+                dir.display()
+            )));
         }
 
         self.store.refresh()?;
-        let (root, files) = scan_dir(&dir, self.config.max_text_bytes)?;
+        let scan = scan_dir_checked(&dir, self.config.max_text_bytes)?;
+        let root = scan.root;
         let opts = self.config.embed_options;
         let embedder = &mut self.embedder;
-        let report = sync_sources(&mut self.store, &root, &files, |f| embedder.embed_source(f, opts), |_, _| {})?;
+        let report = sync_sources_checked(
+            &mut self.store,
+            &root,
+            &scan.files,
+            &scan.unreadable,
+            &scan.skipped,
+            |f| embedder.embed_source(f, opts),
+            |_, _| {},
+        )?;
         self.store.finish()?;
         let total = self.store.len()?;
 
@@ -483,14 +582,21 @@ impl<E: Embedder> McpServer<E> {
             "skipped": report.skipped.iter().map(|(p, r)| json!({ "path": p, "reason": r })).collect::<Vec<_>>(),
             "failed": report.failed.iter().map(|(p, e)| json!({ "path": p, "error": e })).collect::<Vec<_>>(),
         });
-        Ok(json!({ "content": [{ "type": "text", "text": text }], "structuredContent": structured }))
+        Ok(
+            json!({ "content": [{ "type": "text", "text": text }], "structuredContent": structured }),
+        )
     }
 
     fn tool_index_stats(&mut self) -> Result<Value, ToolError> {
         self.store.refresh()?;
         let documents = self.store.len()?;
         let sources = self.store.source_fingerprints()?.len();
-        let dirs: Vec<String> = self.config.allowed_dirs.iter().map(|d| d.display().to_string()).collect();
+        let dirs: Vec<String> = self
+            .config
+            .allowed_dirs
+            .iter()
+            .map(|d| d.display().to_string())
+            .collect();
         let structured = json!({
             "store": self.store.describe(),
             "dimension": self.store.dimension(),
@@ -502,9 +608,15 @@ impl<E: Embedder> McpServer<E> {
             "Store: {}\nDimension: {}\nDocuments: {documents} (from {sources} source files)\nIndexable folders: {}",
             self.store.describe(),
             self.store.dimension(),
-            if dirs.is_empty() { "none (server started without --allow-dir)".to_string() } else { dirs.join(", ") }
+            if dirs.is_empty() {
+                "none (server started without --allow-dir)".to_string()
+            } else {
+                dirs.join(", ")
+            }
         );
-        Ok(json!({ "content": [{ "type": "text", "text": text }], "structuredContent": structured }))
+        Ok(
+            json!({ "content": [{ "type": "text", "text": text }], "structuredContent": structured }),
+        )
     }
 
     /// 從 `args[key]` 讀取路徑並驗證其真實路徑（解析 symlink 與 `..` 後）確實位於 `allowed_dirs` 內，防止目錄穿越攻擊。
@@ -541,7 +653,11 @@ fn parse_top_k(args: &Value) -> Result<usize, ToolError> {
             .as_u64()
             .filter(|&k| (1..=MAX_TOP_K as u64).contains(&k))
             .map(|k| k as usize)
-            .ok_or_else(|| ToolError::InvalidParams(format!("'top_k' must be an integer from 1 to {MAX_TOP_K}"))),
+            .ok_or_else(|| {
+                ToolError::InvalidParams(format!(
+                    "'top_k' must be an integer from 1 to {MAX_TOP_K}"
+                ))
+            }),
     }
 }
 
@@ -551,7 +667,11 @@ fn error_response(id: Value, code: i64, message: &str) -> Value {
 
 /// Tool result for a list of hits: readable text for the model plus structured JSON.
 fn results_response(heading: &str, hits: &[HybridHit], num_terms: usize) -> Value {
-    let results: Vec<Value> = hits.iter().enumerate().map(|(i, h)| hit_json(i + 1, h)).collect();
+    let results: Vec<Value> = hits
+        .iter()
+        .enumerate()
+        .map(|(i, h)| hit_json(i + 1, h))
+        .collect();
     let mut text = if hits.is_empty() {
         format!("{heading}: no matching notes.")
     } else {
@@ -560,7 +680,11 @@ fn results_response(heading: &str, hits: &[HybridHit], num_terms: usize) -> Valu
     for (i, hit) in hits.iter().enumerate() {
         let r = &hit.result;
         let meta = |k: &str| r.metadata.get(k).map(String::as_str);
-        text.push_str(&format!("\n\n[{}] {}", i + 1, r.title.as_deref().unwrap_or("Untitled")));
+        text.push_str(&format!(
+            "\n\n[{}] {}",
+            i + 1,
+            r.title.as_deref().unwrap_or("Untitled")
+        ));
         if let Some(path) = meta("file_path") {
             text.push_str(&format!("\nFile: {path}"));
         }

@@ -1,26 +1,28 @@
 //! 目錄增量索引引擎（Incremental Indexer）。
 //!
 //! ## 運作機制
-//! 每筆寫入向量庫的 [`Document`] 都會被貼上兩個 metadata key：
-//! - [`META_FILE_PATH`]：來源檔案的規範化絕對路徑（作為來源主鍵）
-//! - [`META_CONTENT_HASH`]：`BLAKE3(INDEXER_VERSION + '\0' + 檔案內容位元組)`
+//! 每筆寫入向量庫的 `Document` 都會被貼上兩個 metadata key：
+//! - `META_FILE_PATH`：來源檔案的規範化絕對路徑（作為來源主鍵）
+//! - `META_CONTENT_HASH`：`BLAKE3(INDEXER_VERSION + '\0' + 檔案內容位元組)`
 //!
-//! [`sync_sources`] 比對磁碟掃描結果與庫內指紋：
+//! `sync_sources` / `sync_sources_checked` 比對磁碟掃描結果與庫內指紋：
 //! - **指紋相同**：直接跳過（完全不載入 ONNX 模型，1 秒內同步完成）。
 //! - **新增或變動**：重新切塊／分段編碼，再以原子方式整批替換該檔案的舊片段（檔案變短時多餘舊片段會一併清除）。
-//! - **檔案已刪除**：只移除「本次掃描根目錄底下」已消失的檔案，讓多個資料夾能安全共用同一個索引庫。
-//! - **編碼器未載入**：回傳 [`Embedded::Skip`]，保留庫內既有文件不被誤刪。
+//! - **檔案已刪除**：只移除「本次掃描根目錄底下」已消失的檔案，且絕不刪除讀取失敗子目錄下的舊索引。
+//! - **編碼器未載入**：回傳 `Embedded::Skip`，保留庫內既有文件不被誤刪。
 
-use anyhow::{anyhow, Context, Result};
+use anyhow::{Context, Result, anyhow};
 use std::collections::{HashMap, HashSet};
 use std::fs;
+use std::io::BufReader;
 use std::path::{Path, PathBuf};
 use walkdir::WalkDir;
 
-use crate::audio::AUDIO_EXTENSIONS;
+use crate::audio::{AUDIO_EXTENSIONS, MAX_AUDIO_FILE_BYTES};
 use crate::model::EmbeddingGemma;
 use crate::task::TaskType;
 use crate::vector_store::Document;
+use crate::vision::MAX_IMAGE_FILE_BYTES;
 
 /// Metadata key holding the absolute source file path.
 pub const META_FILE_PATH: &str = "file_path";
@@ -28,7 +30,7 @@ pub const META_FILE_PATH: &str = "file_path";
 pub const META_CONTENT_HASH: &str = "content_hash";
 
 /// 索引格式版本指紋：每當切塊大小、音訊分段規則或文件格式改變時遞增此字串，即可觸發下次同步自動重建。
-pub const INDEXER_VERSION: &str = "egm-indexer-1;text-chunk=600;audio-seg=10s/1s";
+pub const INDEXER_VERSION: &str = "egm-indexer-2;text-chunk=600-hard;audio-seg=10s/1s";
 
 /// 單一文字切塊（chunk）的目標長度（以 Unicode 字元數計算）。
 pub const TEXT_CHUNK_CHARS: usize = 600;
@@ -119,19 +121,43 @@ pub enum FileOutcome {
     Failed,
 }
 
-/// 規範化 `root` 路徑並遞迴列出可索引檔案（依檔名排序以確保重現性）。
+/// 目錄掃描結果：包含可索引檔案清單、讀取失敗路徑與因超限略過的媒體檔（用於防止誤刪既有索引）。
+#[derive(Debug, Clone)]
+pub struct ScanResult {
+    pub root: PathBuf,
+    pub files: Vec<SourceFile>,
+    pub unreadable: Vec<(PathBuf, String)>,
+    pub skipped: Vec<(PathBuf, String)>,
+}
+
+/// 規範化 `root` 路徑並遞迴列出可索引檔案（依檔名排序以確保重現性），同時記錄讀取失敗的子目錄或超限媒體檔。
 ///
-/// 隱藏檔／隱藏資料夾（`.` 開頭如 `.git`、`.obsidian`）會被跳過；`max_text_bytes` 只限制文字檔大小，圖片與音訊不限。
-pub fn scan_dir(root: &Path, max_text_bytes: u64) -> Result<(PathBuf, Vec<SourceFile>)> {
+/// 隱藏檔／隱藏資料夾（`.` 開頭如 `.git`、`.obsidian`）會被跳過；
+/// 文字檔受 `max_text_bytes` 限制，圖片受 `MAX_IMAGE_FILE_BYTES`（50 MiB）限制，
+/// 音訊受 `MAX_AUDIO_FILE_BYTES`（100 MiB）限制（超限媒體會記入 `skipped` 並保留舊索引）。
+pub fn scan_dir_checked(root: &Path, max_text_bytes: u64) -> Result<ScanResult> {
     let root = root
         .canonicalize()
         .with_context(|| format!("Cannot open directory {}", root.display()))?;
     let mut files = Vec::new();
+    let mut unreadable = Vec::new();
+    let mut skipped = Vec::new();
     let walker = WalkDir::new(&root)
         .sort_by_file_name()
         .into_iter()
         .filter_entry(|e| e.depth() == 0 || !e.file_name().to_string_lossy().starts_with('.'));
-    for entry in walker.filter_map(|e| e.ok()) {
+    for entry in walker {
+        let entry = match entry {
+            Ok(e) => e,
+            Err(e) => {
+                let path = e
+                    .path()
+                    .map(Path::to_path_buf)
+                    .unwrap_or_else(|| root.clone());
+                unreadable.push((path, e.to_string()));
+                continue;
+            }
+        };
         if !entry.file_type().is_file() {
             continue;
         }
@@ -147,18 +173,64 @@ pub fn scan_dir(root: &Path, max_text_bytes: u64) -> Result<(PathBuf, Vec<Source
             }
             SourceKind::Text
         } else if IMAGE_EXTENSIONS.contains(&ext.as_str()) {
-            SourceKind::Image
+            match entry.metadata() {
+                Ok(m) if m.len() <= MAX_IMAGE_FILE_BYTES => SourceKind::Image,
+                Ok(m) => {
+                    skipped.push((
+                        path.to_path_buf(),
+                        format!(
+                            "image exceeds size limit ({} bytes > {MAX_IMAGE_FILE_BYTES} bytes)",
+                            m.len()
+                        ),
+                    ));
+                    continue;
+                }
+                Err(e) => {
+                    skipped.push((path.to_path_buf(), format!("cannot stat image: {e}")));
+                    continue;
+                }
+            }
         } else if AUDIO_EXTENSIONS.contains(&ext.as_str()) {
-            SourceKind::Audio
+            match entry.metadata() {
+                Ok(m) if m.len() <= MAX_AUDIO_FILE_BYTES => SourceKind::Audio,
+                Ok(m) => {
+                    skipped.push((
+                        path.to_path_buf(),
+                        format!(
+                            "audio exceeds size limit ({} bytes > {MAX_AUDIO_FILE_BYTES} bytes)",
+                            m.len()
+                        ),
+                    ));
+                    continue;
+                }
+                Err(e) => {
+                    skipped.push((path.to_path_buf(), format!("cannot stat audio: {e}")));
+                    continue;
+                }
+            }
         } else {
             continue;
         };
-        files.push(SourceFile { path: path.to_path_buf(), kind });
+        files.push(SourceFile {
+            path: path.to_path_buf(),
+            kind,
+        });
     }
-    Ok((root, files))
+    Ok(ScanResult {
+        root,
+        files,
+        unreadable,
+        skipped,
+    })
 }
 
-/// 計算來源檔的內容指紋：`BLAKE3(INDEXER_VERSION || 0x00 || file_bytes)`。
+/// 規範化 `root` 路徑並遞迴列出可索引檔案（舊簽名，忽略讀取失敗清單；建議改用 [`scan_dir_checked`]）。
+pub fn scan_dir(root: &Path, max_text_bytes: u64) -> Result<(PathBuf, Vec<SourceFile>)> {
+    let scan = scan_dir_checked(root, max_text_bytes)?;
+    Ok((scan.root, scan.files))
+}
+
+/// 計算來源檔位元組的內容指紋：`BLAKE3(INDEXER_VERSION || 0x00 || file_bytes)`。
 pub fn fingerprint(bytes: &[u8]) -> String {
     let mut hasher = blake3::Hasher::new();
     hasher.update(INDEXER_VERSION.as_bytes());
@@ -167,16 +239,45 @@ pub fn fingerprint(bytes: &[u8]) -> String {
     hasher.finalize().to_hex().to_string()
 }
 
+/// 以串流方式計算檔案的內容指紋（不將整個大檔案載入 RAM）。
+pub fn fingerprint_file(path: &Path) -> std::io::Result<String> {
+    let mut reader = BufReader::new(fs::File::open(path)?);
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(INDEXER_VERSION.as_bytes());
+    hasher.update(&[0]);
+    hasher.update_reader(&mut reader)?;
+    Ok(hasher.finalize().to_hex().to_string())
+}
+
 /// Bring `store` in line with `files` (a scan of `root`).
 ///
-/// `embed` is called only for new or changed files. An [`EmbedError::Fatal`] aborts the sync. Every returned document gets
-/// [`META_FILE_PATH`] and [`META_CONTENT_HASH`] set here, so embedders need not.
-/// Stored sources under `root` that are not in `files` are removed; sources outside
-/// `root` are never touched, so several directories can share one store.
+/// `embed` is called only for new or changed files. An [`EmbedError::Fatal`] aborts the sync.
+/// Stored sources under `root` that are not in `files` are removed; sources outside `root`
+/// are never touched.
 pub fn sync_sources<S, E, P>(
     store: &mut S,
     root: &Path,
     files: &[SourceFile],
+    embed: E,
+    on_progress: P,
+) -> Result<SyncReport>
+where
+    S: IndexStore + ?Sized,
+    E: FnMut(&SourceFile) -> Result<Embedded, EmbedError>,
+    P: FnMut(&SourceFile, FileOutcome),
+{
+    sync_sources_checked(store, root, files, &[], &[], embed, on_progress)
+}
+
+/// 與 [`sync_sources`] 相同，但額外接受 `unreadable` 與 `skipped` 清單：
+/// - 位於 `unreadable` 路徑底下的既有索引會被保留並記入 `report.skipped`；
+/// - 位於 `skipped`（例如超過大小上限的媒體檔）的既有索引也會被保留並記入 `report.skipped`，不會被誤刪。
+pub fn sync_sources_checked<S, E, P>(
+    store: &mut S,
+    root: &Path,
+    files: &[SourceFile],
+    unreadable: &[(PathBuf, String)],
+    skipped: &[(PathBuf, String)],
     mut embed: E,
     mut on_progress: P,
 ) -> Result<SyncReport>
@@ -187,14 +288,27 @@ where
 {
     let mut report = SyncReport::default();
     let stored = store.source_fingerprints()?;
-    let mut seen = HashSet::with_capacity(files.len());
+    let mut seen = HashSet::with_capacity(files.len() + skipped.len());
+
+    for (path, reason) in unreadable {
+        report.skipped.push((
+            path.display().to_string(),
+            format!("unreadable path: {reason}"),
+        ));
+    }
+
+    for (path, reason) in skipped {
+        let key = path.to_string_lossy().into_owned();
+        seen.insert(key.clone());
+        report.skipped.push((key, reason.clone()));
+    }
 
     for file in files {
         let key = file.key();
         seen.insert(key.clone());
 
-        let hash = match fs::read(&file.path) {
-            Ok(bytes) => fingerprint(&bytes),
+        let hash = match fingerprint_file(&file.path) {
+            Ok(h) => h,
             Err(e) => {
                 // Unreadable right now (permissions, mid-write): keep what we have.
                 report.skipped.push((key, format!("cannot read file: {e}")));
@@ -214,7 +328,8 @@ where
             Ok(Embedded::Docs(mut docs)) => {
                 for doc in &mut docs {
                     doc.metadata.insert(META_FILE_PATH.to_string(), key.clone());
-                    doc.metadata.insert(META_CONTENT_HASH.to_string(), hash.clone());
+                    doc.metadata
+                        .insert(META_CONTENT_HASH.to_string(), hash.clone());
                 }
                 report.documents_written += docs.len();
                 store.replace_source(&key, docs)?;
@@ -244,7 +359,11 @@ where
     }
 
     for source in stored.keys() {
-        if !seen.contains(source) && Path::new(source).starts_with(root) {
+        let source_path = Path::new(source);
+        if !seen.contains(source) && source_path.starts_with(root) {
+            if unreadable.iter().any(|(u, _)| source_path.starts_with(u)) {
+                continue;
+            }
             store.remove_source(source)?;
             report.removed += 1;
         }
@@ -275,14 +394,13 @@ pub fn embed_source(
         .file_name()
         .map(|f| f.to_string_lossy().into_owned())
         .unwrap_or_else(|| path.display().to_string());
-    let base_metadata = |modality: &str| {
-        HashMap::from([("modality".to_string(), modality.to_string())])
-    };
+    let base_metadata =
+        |modality: &str| HashMap::from([("modality".to_string(), modality.to_string())]);
 
     match file.kind {
         SourceKind::Text => {
-            let content = fs::read_to_string(path)
-                .map_err(|e| anyhow!("not valid UTF-8 text: {e}"))?;
+            let content =
+                fs::read_to_string(path).map_err(|e| anyhow!("not valid UTF-8 text: {e}"))?;
             let trimmed = content.trim();
             if trimmed.is_empty() {
                 return Ok(Embedded::Docs(Vec::new()));
@@ -342,8 +460,17 @@ pub fn embed_source(
                         (path.display().to_string(), name.clone())
                     } else {
                         (
-                            format!("{}#t={:.1},{:.1}", path.display(), seg.start_secs, seg.end_secs),
-                            format!("{name} [{} – {}]", fmt_secs(seg.start_secs), fmt_secs(seg.end_secs)),
+                            format!(
+                                "{}#t={:.1},{:.1}",
+                                path.display(),
+                                seg.start_secs,
+                                seg.end_secs
+                            ),
+                            format!(
+                                "{name} [{} – {}]",
+                                fmt_secs(seg.start_secs),
+                                fmt_secs(seg.end_secs)
+                            ),
                         )
                     };
                     Document {
@@ -422,6 +549,32 @@ pub fn chunk_text(text: &str, max_chars: usize) -> Vec<String> {
 
             for sentence in paragraph.split_inclusive(&['。', '！', '？', '.', '!', '?'][..]) {
                 let s_len = sentence.chars().count();
+                if s_len > max_chars {
+                    if !sentence_chunk.trim().is_empty() {
+                        chunks.push(sentence_chunk.trim().to_string());
+                        sentence_chunk.clear();
+                        sentence_chars = 0;
+                    }
+                    // 無標點超長句：依 Unicode 字元邊界硬切，避免超出模型上下文後被靜默截斷。
+                    let mut buf = String::new();
+                    let mut count = 0;
+                    for ch in sentence.chars() {
+                        buf.push(ch);
+                        count += 1;
+                        if count >= max_chars {
+                            let piece = buf.trim();
+                            if !piece.is_empty() {
+                                chunks.push(piece.to_string());
+                            }
+                            buf.clear();
+                            count = 0;
+                        }
+                    }
+                    if !buf.trim().is_empty() {
+                        chunks.push(buf.trim().to_string());
+                    }
+                    continue;
+                }
                 if sentence_chars + s_len > max_chars && !sentence_chunk.is_empty() {
                     chunks.push(sentence_chunk.trim().to_string());
                     sentence_chunk.clear();

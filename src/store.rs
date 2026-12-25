@@ -1,21 +1,21 @@
-//! [`Store`] 統一門面：封裝本機 JSON 檔案與 PostgreSQL `pgvector` 兩種後端。
+//! `Store` 統一門面：封裝本機 JSON 檔案與 PostgreSQL `pgvector` 兩種後端。
 //!
-//! 同時實作 [`IndexStore`]（增量索引）與 [`SearchBackend`]（混合檢索），
+//! 同時實作 `IndexStore`（增量索引）與 `SearchBackend`（混合檢索），
 //! 讓上層 CLI、MCP server 與 REST API（Full 模式）不必關心底層儲存型態。
 //!
-//! - **原子寫入**：JSON 模式在 [`Store::finish`] 時先寫暫存檔再 `rename`，避免讀取端讀到寫一半的檔案。
-//! - **跨進程同步**：JSON 模式在 [`Store::refresh`] 會比對檔案 `mtime`，若外部 CLI 剛更新過索引即自動重載。
+//! - **原子寫入**：JSON 模式在 `Store::finish` 時先寫同目錄暫存檔（`0o600`）並 `sync_all()` 後再 `rename`，避免讀取端讀到寫一半的檔案。
+//! - **跨進程同步**：JSON 模式在 `Store::refresh` 會比對檔案 `mtime`，若外部 CLI 剛更新過索引即自動重載。
 
-use anyhow::{anyhow, Context, Result};
+use anyhow::{Context, Result, anyhow};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
+#[cfg(feature = "pgvector")]
+use crate::PgVectorStore;
 use crate::indexer::IndexStore;
 use crate::search::SearchBackend;
 use crate::vector_store::{Document, SearchResult, VectorStore};
-#[cfg(feature = "pgvector")]
-use crate::PgVectorStore;
 
 /// 統一封裝 JSON 向量檔或 `pgvector` 資料表的後端枚舉。
 pub enum Store {
@@ -43,14 +43,22 @@ impl Store {
     pub fn json_load(path: PathBuf) -> Result<Self> {
         let store = load_json(&path)?;
         let loaded_mtime = mtime(&path);
-        Ok(Store::Json { store, path, loaded_mtime })
+        Ok(Store::Json {
+            store,
+            path,
+            loaded_mtime,
+        })
     }
 
     /// Load the JSON store at `path` if it exists (its dimension must equal `dimension`),
     /// else start empty. `reset` always starts empty.
     pub fn json_open_or_create(dimension: usize, path: PathBuf, reset: bool) -> Result<Self> {
         if reset || !path.exists() {
-            return Ok(Store::Json { store: VectorStore::new(dimension), path, loaded_mtime: None });
+            return Ok(Store::Json {
+                store: VectorStore::new(dimension),
+                path,
+                loaded_mtime: None,
+            });
         }
         let store = load_json(&path)?;
         if store.dimension != 0 && store.dimension != dimension {
@@ -62,7 +70,11 @@ impl Store {
             ));
         }
         let loaded_mtime = mtime(&path);
-        Ok(Store::Json { store, path, loaded_mtime })
+        Ok(Store::Json {
+            store,
+            path,
+            loaded_mtime,
+        })
     }
 
     /// Open an existing JSON store, or create an empty one with `default_dimension`.
@@ -77,9 +89,9 @@ impl Store {
     /// Open an existing pgvector table, or create it with `default_dimension`.
     #[cfg(feature = "pgvector")]
     pub fn pg_open_any(url: &str, table: &str, default_dimension: usize) -> Result<Self> {
-        let pg = match PgVectorStore::open(url, table) {
-            Ok(pg) => pg,
-            Err(_) => PgVectorStore::connect(url, table, default_dimension)?,
+        let pg = match PgVectorStore::open_if_exists(url, table)? {
+            Some(pg) => pg,
+            None => PgVectorStore::connect(url, table, default_dimension)?,
         };
         Ok(Store::Pg(Box::new(pg)))
     }
@@ -118,17 +130,41 @@ impl Store {
         Ok(fps.values().filter(|h| h.is_none()).count())
     }
 
-    /// 將待寫入的變更持久化：JSON 採「寫暫存檔再 rename」原子替換，避免讀寫併發損壞；pgvector 寫入時已直接 commit。
+    /// 將待寫入的變更持久化：JSON 採「寫同目錄隨機暫存檔（`0o600`）+ `sync_all()` + 原子 `persist`」，避免讀寫併發損壞；pgvector 寫入時已直接 commit。
     pub fn finish(&mut self) -> Result<()> {
         match self {
-            Store::Json { store, path, loaded_mtime } => {
-                let file_name = path
-                    .file_name()
-                    .ok_or_else(|| anyhow!("Invalid store path {}", path.display()))?
-                    .to_string_lossy();
-                let tmp = path.with_file_name(format!(".{file_name}.tmp-{}", std::process::id()));
-                store.save_to_file(&tmp)?;
-                std::fs::rename(&tmp, &*path)
+            Store::Json {
+                store,
+                path,
+                loaded_mtime,
+            } => {
+                use std::io::Write;
+                let parent = path
+                    .parent()
+                    .filter(|p| !p.as_os_str().is_empty())
+                    .unwrap_or_else(|| Path::new("."));
+                let mut tmp = tempfile::Builder::new()
+                    .prefix(".egm-store-")
+                    .suffix(".tmp")
+                    .tempfile_in(parent)
+                    .with_context(|| {
+                        format!("Failed to create temp file in {}", parent.display())
+                    })?;
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    tmp.as_file()
+                        .set_permissions(std::fs::Permissions::from_mode(0o600))
+                        .with_context(|| "Failed to set temp store permissions to 0600")?;
+                }
+                {
+                    let mut writer = std::io::BufWriter::new(tmp.as_file_mut());
+                    serde_json::to_writer(&mut writer, store)?;
+                    writer.flush()?;
+                }
+                tmp.as_file().sync_all()?;
+                tmp.persist(&*path)
+                    .map_err(|e| anyhow::Error::new(e.error))
                     .with_context(|| format!("Failed to replace {}", path.display()))?;
                 *loaded_mtime = mtime(path);
                 Ok(())
@@ -141,7 +177,11 @@ impl Store {
     /// 若磁碟上的 JSON 檔 mtime 已變動（例如外部 CLI 剛重新索引），則自動重新載入；pgvector 為 no-op。
     pub fn refresh(&mut self) -> Result<bool> {
         match self {
-            Store::Json { store, path, loaded_mtime } => {
+            Store::Json {
+                store,
+                path,
+                loaded_mtime,
+            } => {
                 let current = mtime(path);
                 if current.is_none() || current == *loaded_mtime {
                     return Ok(false);

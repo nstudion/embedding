@@ -68,7 +68,9 @@ fn test_pg_roundtrip_search_and_upsert() {
     assert_eq!(results[0].title.as_deref(), Some("title a"));
 
     // Re-adding the same id overwrites instead of duplicating.
-    store.add(doc("a", vec![0.0, 0.0, 1.0, 0.0], "text")).unwrap();
+    store
+        .add(doc("a", vec![0.0, 0.0, 1.0, 0.0], "text"))
+        .unwrap();
     assert_eq!(store.len().unwrap(), 3);
     let results = store.search(&[0.0, 0.0, 1.0, 0.0], 1).unwrap();
     assert_eq!(results[0].id, "a");
@@ -121,17 +123,30 @@ fn test_pg_index_store_sources() {
     };
 
     store
-        .replace_source("/n/a.md", vec![src_doc("a:0", "/n/a.md", Some("h1")), src_doc("a:1", "/n/a.md", Some("h1"))])
+        .replace_source(
+            "/n/a.md",
+            vec![
+                src_doc("a:0", "/n/a.md", Some("h1")),
+                src_doc("a:1", "/n/a.md", Some("h1")),
+            ],
+        )
         .unwrap();
-    store.replace_source("/n/b.md", vec![src_doc("b:0", "/n/b.md", None)]).unwrap();
+    store
+        .replace_source("/n/b.md", vec![src_doc("b:0", "/n/b.md", None)])
+        .unwrap();
     let fps = store.source_fingerprints().unwrap();
     assert_eq!(fps["/n/a.md"], Some("h1".to_string()));
     assert_eq!(fps["/n/b.md"], None);
 
     // Replacing with fewer documents drops the stale ones.
-    store.replace_source("/n/a.md", vec![src_doc("a:0", "/n/a.md", Some("h2"))]).unwrap();
+    store
+        .replace_source("/n/a.md", vec![src_doc("a:0", "/n/a.md", Some("h2"))])
+        .unwrap();
     assert_eq!(store.len().unwrap(), 2);
-    assert_eq!(store.source_fingerprints().unwrap()["/n/a.md"], Some("h2".to_string()));
+    assert_eq!(
+        store.source_fingerprints().unwrap()["/n/a.md"],
+        Some("h2".to_string())
+    );
 
     // A dimension error rolls the whole replace back.
     let mut bad = src_doc("a:9", "/n/a.md", Some("h3"));
@@ -147,8 +162,8 @@ fn test_pg_index_store_sources() {
 
 #[test]
 fn test_pg_keyword_search_matches_json_store() {
-    use embedding_gemma_2::search::{keyword_terms, SearchBackend};
     use embedding_gemma_2::VectorStore;
+    use embedding_gemma_2::search::{SearchBackend, keyword_terms};
     let Some(url) = test_url() else {
         eprintln!("skipping: PGVECTOR_TEST_URL not set");
         return;
@@ -174,7 +189,15 @@ fn test_pg_keyword_search_matches_json_store() {
     pg.add_batch(docs.clone()).unwrap();
     json.add_batch(docs).unwrap();
 
-    for q in ["咖啡豆和牛奶", "pgvector", "100%", "literal_under", "under\\score", "牙醫", "購物 牛奶"] {
+    for q in [
+        "咖啡豆和牛奶",
+        "pgvector",
+        "100%",
+        "literal_under",
+        "under\\score",
+        "牙醫",
+        "購物 牛奶",
+    ] {
         let terms = keyword_terms(q);
         let from_pg: Vec<(String, f32)> = SearchBackend::keyword_search(&mut pg, &terms, 10)
             .unwrap()
@@ -190,7 +213,10 @@ fn test_pg_keyword_search_matches_json_store() {
     }
     // LIKE wildcards in terms are literal: "100%" must not match everything.
     let hits = SearchBackend::keyword_search(&mut pg, &keyword_terms("100%"), 10).unwrap();
-    assert_eq!(hits.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(), vec!["e"]);
+    assert_eq!(
+        hits.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(),
+        vec!["e"]
+    );
 
     PgVectorStore::reset(&url, table, 2).unwrap();
 }

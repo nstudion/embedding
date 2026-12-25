@@ -2,12 +2,12 @@
 //!
 //! ## 專為中英混排筆記設計的關鍵字規則
 //! 中文沒有空白分詞，因此本模組採用與 `pg_store.rs` 完全對齊的雙向規則：
-//! - [`keyword_terms`]：英文／數字保留完整小寫單字；連續 3 字以上の中日韓（CJK）字元
+//! - `keyword_terms`：英文／數字保留完整小寫單字；連續 3 字以上的中日韓（CJK）字元
 //!   切成重疊雙字詞（例如 `"咖啡豆"` → `"咖啡"`, `"啡豆"`）。
-//! - 子字串比對：在轉小寫後的 `title + " " + content` 搜尋，至少須命中 [`min_matched_terms`]
+//! - 子字串比對：在轉小寫後的 `title + " " + content` 搜尋，至少須命中 `min_matched_terms`
 //!   （總詞數的三分之一，最少 1 詞）才算合格，再依「命中詞數 → 總出現次數 → 文件 ID」排序。
 //!
-//! `VectorStore`（Rust 記憶體）與 `PgVectorStore`（PostgreSQL SQL）皆實作 [`SearchBackend`]
+//! `VectorStore`（Rust 記憶體）與 `PgVectorStore`（PostgreSQL SQL）皆實作 `SearchBackend`
 //! 並保證產生完全一致的關鍵字排序（見 `tests/pg_store_tests.rs`）。
 
 use anyhow::Result;
@@ -157,9 +157,14 @@ pub fn hybrid_search<B: SearchBackend + ?Sized>(
         return Ok(Vec::new());
     }
     let terms = query_text.map(keyword_terms).unwrap_or_default();
-    let mode = if terms.is_empty() { SearchMode::Vector } else { mode };
+    let mode = if terms.is_empty() {
+        SearchMode::Vector
+    } else {
+        mode
+    };
     let need_vec = || {
-        query_vec.ok_or_else(|| anyhow::anyhow!("a query embedding is required for {mode:?} search"))
+        query_vec
+            .ok_or_else(|| anyhow::anyhow!("a query embedding is required for {mode:?} search"))
     };
 
     match mode {
@@ -258,11 +263,16 @@ where
     let mut scored: Vec<(usize, usize, &crate::vector_store::Document)> = docs
         .into_iter()
         .filter_map(|d| {
-            let (matched, occ) = keyword_match(&keyword_haystack(d.title.as_deref(), &d.content), terms);
+            let (matched, occ) =
+                keyword_match(&keyword_haystack(d.title.as_deref(), &d.content), terms);
             (matched >= min).then_some((matched, occ, d))
         })
         .collect();
-    scored.sort_by(|a, b| b.0.cmp(&a.0).then(b.1.cmp(&a.1)).then_with(|| a.2.id.cmp(&b.2.id)));
+    scored.sort_by(|a, b| {
+        b.0.cmp(&a.0)
+            .then(b.1.cmp(&a.1))
+            .then_with(|| a.2.id.cmp(&b.2.id))
+    });
     scored
         .into_iter()
         .take(limit)

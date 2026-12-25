@@ -1,8 +1,8 @@
 //! Hybrid search: keyword term extraction, keyword ranking, RRF fusion (no models needed).
 
 use embedding_gemma_2::search::{
-    hybrid_search, keyword_match, keyword_search_docs, keyword_terms, min_matched_terms, rrf_fuse,
-    SearchBackend, SearchMode, RRF_K,
+    RRF_K, SearchBackend, SearchMode, hybrid_search, keyword_match, keyword_search_docs,
+    keyword_terms, min_matched_terms, rrf_fuse,
 };
 use embedding_gemma_2::{Document, SearchResult, VectorStore};
 use std::collections::HashMap;
@@ -24,7 +24,10 @@ fn doc(id: &str, content: &str, embedding: Vec<f32>) -> Document {
 #[test]
 fn test_keyword_terms() {
     // CJK runs of 3+ chars → overlapping bigrams.
-    assert_eq!(keyword_terms("咖啡豆和牛奶"), s(&["咖啡", "啡豆", "豆和", "和牛", "牛奶"]));
+    assert_eq!(
+        keyword_terms("咖啡豆和牛奶"),
+        s(&["咖啡", "啡豆", "豆和", "和牛", "牛奶"])
+    );
     // Two-char CJK runs stay whole; Latin is lowercased; punctuation splits.
     assert_eq!(keyword_terms("牙醫, PgVector!"), s(&["牙醫", "pgvector"]));
     // Script changes split runs; single chars dropped when other terms exist.
@@ -47,7 +50,10 @@ fn test_min_matched_and_match_counts() {
     assert_eq!(min_matched_terms(3), 1);
     assert_eq!(min_matched_terms(5), 2);
     assert_eq!(min_matched_terms(9), 3);
-    assert_eq!(keyword_match("咖啡加牛奶，再一杯咖啡", &s(&["咖啡", "牛奶", "紅茶"])), (2, 3));
+    assert_eq!(
+        keyword_match("咖啡加牛奶，再一杯咖啡", &s(&["咖啡", "牛奶", "紅茶"])),
+        (2, 3)
+    );
 }
 
 #[test]
@@ -55,11 +61,14 @@ fn test_keyword_search_docs_ranking() {
     let docs = vec![
         doc("a", "早上喝咖啡", vec![]),
         doc("b", "咖啡豆和牛奶記得買。咖啡豆快用完了", vec![]),
-        doc("c", "和牛燒肉", vec![]),       // only the stray bigram 和牛 → below threshold
+        doc("c", "和牛燒肉", vec![]), // only the stray bigram 和牛 → below threshold
         doc("d", "咖啡和牛奶", vec![]),
     ];
     let terms = keyword_terms("咖啡豆和牛奶"); // 5 terms, need ≥ 2
-    let ids: Vec<String> = keyword_search_docs(&docs, &terms, 10).into_iter().map(|r| r.id).collect();
+    let ids: Vec<String> = keyword_search_docs(&docs, &terms, 10)
+        .into_iter()
+        .map(|r| r.id)
+        .collect();
     // b: all 5; d: 咖啡, 和牛, 牛奶 = 3; a: 1 (dropped); c: 1 (dropped).
     assert_eq!(ids, vec!["b", "d"]);
     let top = &keyword_search_docs(&docs, &terms, 1)[0];
@@ -76,7 +85,13 @@ fn test_keyword_matches_title_case_insensitive() {
 }
 
 fn result(id: &str, score: f32) -> SearchResult {
-    SearchResult { id: id.into(), title: None, content: String::new(), score, metadata: HashMap::new() }
+    SearchResult {
+        id: id.into(),
+        title: None,
+        content: String::new(),
+        score,
+        metadata: HashMap::new(),
+    }
 }
 
 #[test]
@@ -110,16 +125,34 @@ fn test_hybrid_search_modes_on_vector_store() {
     let ids = |hits: Vec<embedding_gemma_2::search::HybridHit>| -> Vec<String> {
         hits.into_iter().map(|h| h.result.id).collect()
     };
-    assert_eq!(ids(hybrid_search(&mut store, Some("牙醫"), Some(&q), 3, SearchMode::Vector).unwrap()), vec!["near", "mid", "kw"]);
-    assert_eq!(ids(hybrid_search(&mut store, Some("牙醫"), None, 3, SearchMode::Keyword).unwrap()), vec!["kw"]);
+    assert_eq!(
+        ids(hybrid_search(&mut store, Some("牙醫"), Some(&q), 3, SearchMode::Vector).unwrap()),
+        vec!["near", "mid", "kw"]
+    );
+    assert_eq!(
+        ids(hybrid_search(&mut store, Some("牙醫"), None, 3, SearchMode::Keyword).unwrap()),
+        vec!["kw"]
+    );
     // Hybrid: kw is last by vector but first by keyword, so it beats "mid".
-    let hybrid = ids(hybrid_search(&mut store, Some("牙醫"), Some(&q), 3, SearchMode::Hybrid).unwrap());
+    let hybrid =
+        ids(hybrid_search(&mut store, Some("牙醫"), Some(&q), 3, SearchMode::Hybrid).unwrap());
     assert_eq!(hybrid, vec!["kw", "near", "mid"]);
     // No usable terms (or no text, e.g. an image query) → vector ranking.
-    assert_eq!(ids(hybrid_search(&mut store, Some("?!"), Some(&q), 3, SearchMode::Hybrid).unwrap()), vec!["near", "mid", "kw"]);
-    assert_eq!(ids(hybrid_search(&mut store, None, Some(&q), 1, SearchMode::Keyword).unwrap()), vec!["near"]);
+    assert_eq!(
+        ids(hybrid_search(&mut store, Some("?!"), Some(&q), 3, SearchMode::Hybrid).unwrap()),
+        vec!["near", "mid", "kw"]
+    );
+    assert_eq!(
+        ids(hybrid_search(&mut store, None, Some(&q), 1, SearchMode::Keyword).unwrap()),
+        vec!["near"]
+    );
     // Keyword mode needs no embedding; vector mode does.
     assert!(hybrid_search(&mut store, Some("牙醫"), None, 3, SearchMode::Vector).is_err());
     // The trait is what the CLI calls.
-    assert_eq!(SearchBackend::keyword_search(&mut store, &keyword_terms("牙醫"), 5).unwrap().len(), 1);
+    assert_eq!(
+        SearchBackend::keyword_search(&mut store, &keyword_terms("牙醫"), 5)
+            .unwrap()
+            .len(),
+        1
+    );
 }

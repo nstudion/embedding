@@ -10,12 +10,12 @@
 //! 之所以縮放目標邊長必須是 `48`（`16 × 3`）的倍數，是因為視覺編碼器內部會把每 `3×3` 個
 //! `16×16` patch 做一次空間 pooling 濃縮成 1 個 soft token（單張圖最多產生 280 個 soft tokens）。
 
-use anyhow::{anyhow, Result};
-use image::{imageops::FilterType, DynamicImage, GenericImageView};
+use anyhow::{Result, anyhow};
+use image::{DynamicImage, GenericImageView, imageops::FilterType};
 use ndarray::Array2;
 use ort::inputs;
-use ort::session::builder::AutoDevicePolicy;
 use ort::session::Session;
+use ort::session::builder::AutoDevicePolicy;
 use ort::value::Value;
 use std::path::Path;
 
@@ -30,6 +30,13 @@ pub const MAX_PATCHES: u32 = MAX_SOFT_TOKENS * (POOLING_KERNEL_SIZE * POOLING_KE
 /// 單一 patch 展平後的維度：`16 × 16 × 3 (RGB) = 768`。
 pub const PATCH_DIM: usize = (PATCH_SIZE * PATCH_SIZE * 3) as usize; // 768
 
+/// 單一影像檔案大小上限（50 MiB）。
+pub const MAX_IMAGE_FILE_BYTES: u64 = 50 * 1024 * 1024;
+/// 影像解碼記憶體上限（256 MiB），防範解壓縮炸彈耗盡記憶體。
+pub const MAX_IMAGE_DECODE_ALLOC: u64 = 256 * 1024 * 1024;
+/// 單邊最大影像像素上限（16,384 px）。
+pub const MAX_IMAGE_DIM: u32 = 16_384;
+
 /// 封裝視覺 ONNX Session 的編碼器，負責把圖片轉成主模型可吃的 soft tokens。
 pub struct VisionEncoder {
     session: Session,
@@ -37,9 +44,15 @@ pub struct VisionEncoder {
 
 impl VisionEncoder {
     /// 從 ONNX 檔案載入視覺編碼器（強制 CPU 執行以避免 macOS CoreML 問題）。
-    pub fn new<P: AsRef<Path>>(
+    pub fn new<P: AsRef<Path>>(model_path: P, env: &ort::environment::Environment) -> Result<Self> {
+        Self::new_with_threads(model_path, env, None)
+    }
+
+    /// 從 ONNX 檔案載入視覺編碼器，並可選指定 intra-op 執行緒數。
+    pub fn new_with_threads<P: AsRef<Path>>(
         model_path: P,
         env: &ort::environment::Environment,
+        intra_threads: Option<usize>,
     ) -> Result<Self> {
         let model_path = model_path.as_ref();
         if !model_path.exists() {
@@ -49,10 +62,18 @@ impl VisionEncoder {
             ));
         }
 
-        let session = Session::builder(env)
+        let mut builder = Session::builder(env)
             .map_err(|e| anyhow!("Failed to create SessionBuilder for vision: {e}"))?
             .with_auto_device(AutoDevicePolicy::PreferCPU)
             .map_err(|e| anyhow!("Failed to set vision device policy: {e}"))?
+            .with_inter_threads(1)
+            .map_err(|e| anyhow!("Failed to set vision inter-op threads: {e}"))?;
+        if let Some(threads) = intra_threads.filter(|&n| n > 0) {
+            builder = builder
+                .with_intra_threads(threads)
+                .map_err(|e| anyhow!("Failed to set vision intra-op threads: {e}"))?;
+        }
+        let session = builder
             .commit_from_file(model_path)
             .map_err(|e| anyhow!("Failed to load vision ONNX model: {e}"))?;
 
@@ -61,7 +82,21 @@ impl VisionEncoder {
 
     /// 讀取圖片檔案並編碼為形狀 `[num_soft_tokens, 512]` 的視覺特徵張量與 token 數。
     pub fn encode_image<P: AsRef<Path>>(&mut self, image_path: P) -> Result<(Array2<f32>, usize)> {
-        let img = image::open(image_path)?;
+        let image_path = image_path.as_ref();
+        let file_len = std::fs::metadata(image_path)?.len();
+        if file_len > MAX_IMAGE_FILE_BYTES {
+            return Err(anyhow!(
+                "Image file {} is too large ({file_len} bytes, max {MAX_IMAGE_FILE_BYTES} bytes)",
+                image_path.display()
+            ));
+        }
+        let mut reader = image::ImageReader::open(image_path)?;
+        let mut limits = image::Limits::default();
+        limits.max_image_width = Some(MAX_IMAGE_DIM);
+        limits.max_image_height = Some(MAX_IMAGE_DIM);
+        limits.max_alloc = Some(MAX_IMAGE_DECODE_ALLOC);
+        reader.limits(limits);
+        let img = reader.decode()?;
         self.encode_dynamic_image(&img)
     }
 
@@ -118,14 +153,9 @@ impl VisionEncoder {
             }
         }
 
-        let pv_tensor = ndarray::Array3::from_shape_vec(
-            (1, MAX_PATCHES as usize, PATCH_DIM),
-            pv_vec,
-        )?;
-        let pos_tensor = ndarray::Array3::from_shape_vec(
-            (1, MAX_PATCHES as usize, 2),
-            pos_vec,
-        )?;
+        let pv_tensor =
+            ndarray::Array3::from_shape_vec((1, MAX_PATCHES as usize, PATCH_DIM), pv_vec)?;
+        let pos_tensor = ndarray::Array3::from_shape_vec((1, MAX_PATCHES as usize, 2), pos_vec)?;
 
         let pv_val = Value::from_array(pv_tensor)?;
         let pos_val = Value::from_array(pos_tensor)?;
@@ -179,7 +209,8 @@ pub fn get_aspect_ratio_preserving_size(
     let mut target_h = (ideal_h / side_mult).floor() * side_mult;
     let mut target_w = (ideal_w / side_mult).floor() * side_mult;
 
-    let max_side_len = ((max_patches / (pooling_kernel_size * pooling_kernel_size)) as f64) * side_mult;
+    let max_side_len =
+        ((max_patches / (pooling_kernel_size * pooling_kernel_size)) as f64) * side_mult;
 
     if target_h == 0.0 && target_w == 0.0 {
         target_h = side_mult;

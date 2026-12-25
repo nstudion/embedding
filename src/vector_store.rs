@@ -3,7 +3,7 @@
 //! 實作 [`crate::indexer::IndexStore`]（增量替換／刪除）與 [`crate::search::SearchBackend`]
 //! （向量 + 關鍵字檢索），適合作為本機單機測試與小型筆記庫的零依賴後端。
 
-use anyhow::{anyhow, Result};
+use anyhow::{Result, anyhow};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs::File;
@@ -110,14 +110,32 @@ impl VectorStore {
             .collect();
 
         // Sort descending by similarity score
-        scored.sort_by(|a, b| b.score.partial_cmp(&a.score).unwrap_or(std::cmp::Ordering::Equal));
+        scored.sort_by(|a, b| {
+            b.score
+                .partial_cmp(&a.score)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
 
         scored.truncate(top_k);
         Ok(scored)
     }
 
-    /// Save the vector store to a JSON file
+    /// Save the vector store to a JSON file (restricted to mode `0600` on Unix).
     pub fn save_to_file<P: AsRef<Path>>(&self, path: P) -> Result<()> {
+        let path = path.as_ref();
+        #[cfg(unix)]
+        let file = {
+            use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+            let f = std::fs::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .mode(0o600)
+                .open(path)?;
+            f.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+            f
+        };
+        #[cfg(not(unix))]
         let file = File::create(path)?;
         let writer = BufWriter::new(file);
         serde_json::to_writer(writer, self)?;
@@ -135,11 +153,16 @@ impl VectorStore {
 
 impl crate::indexer::IndexStore for VectorStore {
     fn source_fingerprints(&mut self) -> Result<HashMap<String, Option<String>>> {
-        use crate::indexer::{collapse_fingerprints, META_CONTENT_HASH, META_FILE_PATH};
-        Ok(collapse_fingerprints(self.documents.iter().filter_map(|d| {
-            let source = d.metadata.get(META_FILE_PATH)?;
-            Some((source.as_str(), d.metadata.get(META_CONTENT_HASH).map(String::as_str)))
-        })))
+        use crate::indexer::{META_CONTENT_HASH, META_FILE_PATH, collapse_fingerprints};
+        Ok(collapse_fingerprints(self.documents.iter().filter_map(
+            |d| {
+                let source = d.metadata.get(META_FILE_PATH)?;
+                Some((
+                    source.as_str(),
+                    d.metadata.get(META_CONTENT_HASH).map(String::as_str),
+                ))
+            },
+        )))
     }
 
     fn replace_source(&mut self, source: &str, docs: Vec<Document>) -> Result<()> {
@@ -174,6 +197,10 @@ impl crate::search::SearchBackend for VectorStore {
     }
 
     fn keyword_search(&mut self, terms: &[String], limit: usize) -> Result<Vec<SearchResult>> {
-        Ok(crate::search::keyword_search_docs(&self.documents, terms, limit))
+        Ok(crate::search::keyword_search_docs(
+            &self.documents,
+            terms,
+            limit,
+        ))
     }
 }

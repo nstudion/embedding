@@ -63,7 +63,7 @@ embedding-gemma-2/
 │   ├── indexer.rs               # 目錄掃描、文字切塊與 BLAKE3 增量索引同步
 │   ├── search.rs                # 向量 + 關鍵字（CJK bi-gram）RRF 混合檢索
 │   ├── mcp.rs                   # stdio JSON-RPC MCP 伺服器與 Embedder 抽象層
-│   ├── http.rs                  # 本機 REST API（tiny_http，含 --embed-only 無狀態模式）
+│   ├── http.rs                  # 本機 REST API（axum + hyper + 獨立 OS worker，含 --embed-only 無狀態模式）
 │   └── main.rs                  # CLI 介面（embed, similarity, index, search, serve, api...）
 ├── docs/                        # 示範知識庫文件（包含 Markdown、圖片與音訊測試檔）
 │   ├── test_image.ppm           # 示範測試圖片
@@ -343,7 +343,7 @@ curl -s -H "$H" -X POST http://127.0.0.1:8787/v1/index
 
 - **只能聽 loopback**：`--listen` 預設 `127.0.0.1:8787`，給 `0.0.0.0` 或區網 IP 會拒絕啟動；只有明確加上 `--allow-non-loopback`（給容器用）才允許。
 - **一定要 token**：即使只聽本機，瀏覽器裡任何網頁都能對 `localhost` 發請求，所以 `/v1/*` 都要 `Authorization: Bearer <token>`（比對採固定時間）。
-- **檢查 Host header**：必須是 `localhost`、`127.0.0.1`、`[::1]`，或 `--allowed-host` 明確加入的名稱，擋掉 DNS rebinding 攻擊。
+- **檢查 Host header**：`/v1/*` 必須是 `localhost`、`127.0.0.1`、`[::1]`，或 `--allowed-host` 明確加入的名稱，擋掉 DNS rebinding 攻擊；`GET /health` 豁免 `Host` 檢查（方便 K8s kubelet Pod IP 探針），且若推論 worker 退出會回 `503`。
 - 不送 CORS header，瀏覽器跨網域讀不到回應。
 - 請求依序處理（模型一次處理一個請求）。
 
@@ -386,7 +386,7 @@ claude mcp add notes -- docker compose -f /絕對路徑/embedding-gemma-2/compos
 
 注意：容器內索引的檔案路徑是容器路徑（`/notes/...`）。同一個資料表不要同時用主機 CLI（主機路徑）和容器建索引，否則同一份筆記會被當成兩個不同的來源。
 
-可透過環境變數設定的參數：`EGM_MODEL_DIR`、`EGM_API_TOKEN`、`EGM_LISTEN`、`EGM_ALLOW_NON_LOOPBACK`、`EGM_ALLOWED_HOSTS`、`EGM_EMBED_ONLY`、`EGM_TEXT_ONLY`、`PGVECTOR_URL`、`PGPASSWORD`。
+可透過環境變數設定的參數：`EGM_MODEL_DIR`、`EGM_API_TOKEN`、`EGM_LISTEN`、`EGM_ALLOW_NON_LOOPBACK`、`EGM_ALLOWED_HOSTS`、`EGM_EMBED_ONLY`、`EGM_TEXT_ONLY`、`EGM_INTRA_THREADS`、`EGM_MAX_EMBED_TOKENS`（預設 `1024`，`0` 不設 API 上限）、`PGVECTOR_URL`、`PGPASSWORD`。
 
 ### 5. 互動式 REPL (`interactive`)
 
@@ -489,7 +489,7 @@ cargo test
 ## Global Side Effects
 - **Model Provisioning & Inference**: `scripts/download_models.sh` fetches 11 artifacts from `huggingface.co` into `models/`; runtime commands load ONNX sessions and `tokenizer.json` from `models/` and execute CPU inference.
 - **Store & Filesystem Persistence**: `index` and MCP/HTTP indexing scan directories, write atomic sibling temp-file renames for JSON stores (`[src/store.rs:Store::finish]`), or execute PostgreSQL DDL (`CREATE EXTENSION`, `CREATE TABLE`, `CREATE INDEX`, `DROP TABLE` on `--reset`) and transactional upserts/deletes (`[src/pg_store.rs]`).
-- **Process I/O & Network Listeners**: `serve` reads/writes JSON-RPC over `stdin`/`stdout`; `api` binds a `tiny_http` TCP listener (default `127.0.0.1:8787`) and may read `/dev/urandom` to generate an ephemeral Bearer token printed to `stderr`.
+- **Process I/O & Network Listeners**: `serve` reads/writes JSON-RPC over `stdin`/`stdout`; `api` binds an `axum`/`hyper` HTTP/1.1 TCP listener (default `127.0.0.1:8787`, delegating inference/DB calls to a dedicated OS worker thread) and uses `getrandom` to generate an ephemeral Bearer token printed to `stderr`.
 
 ## System Verification
 - Run: `cargo test` (from `embedding-gemma-2` root; runs pure-logic unit/HTTP/MCP/indexer/search/pgpass tests without requiring ONNX model files; run `PGVECTOR_TEST_URL=postgres://localhost/egm cargo test --test pg_store_tests` for PostgreSQL integration tests)

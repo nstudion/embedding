@@ -11,15 +11,15 @@
 //! 本模組的 STFT、Hann 窗與 HTK Mel filterbank 與 Hugging Face `transformers.audio_utils`
 //! 保持 `< 1e-7` 的數值一致度（見 `tests/multimodal_tests.rs`），請勿隨意更動 DSP 常數。
 
-use anyhow::{anyhow, Result};
+use anyhow::{Result, anyhow};
 use hound::WavReader;
 use ndarray::{Array2, Array3};
 use ort::inputs;
-use ort::session::builder::AutoDevicePolicy;
 use ort::session::Session;
+use ort::session::builder::AutoDevicePolicy;
 use ort::value::Value;
-use rustfft::num_complex::Complex;
 use rustfft::FftPlanner;
+use rustfft::num_complex::Complex;
 use std::f32::consts::PI;
 use std::path::Path;
 use std::sync::Arc;
@@ -46,9 +46,18 @@ pub const MAX_AUDIO_SAMPLES: usize = 179_360;
 /// 長錄音分段索引的預設視窗長度（10 秒）與前後重疊長度（1 秒）。
 pub const SEGMENT_SAMPLES: usize = 10 * SAMPLING_RATE as usize;
 pub const SEGMENT_OVERLAP_SAMPLES: usize = SAMPLING_RATE as usize;
-const _: () = assert!(SEGMENT_SAMPLES <= MAX_AUDIO_SAMPLES && SEGMENT_OVERLAP_SAMPLES < SEGMENT_SAMPLES);
+const _: () =
+    assert!(SEGMENT_SAMPLES <= MAX_AUDIO_SAMPLES && SEGMENT_OVERLAP_SAMPLES < SEGMENT_SAMPLES);
 /// 梅爾前端可接受的最短音訊樣本數（加上左側 160 點補零後至少須湊滿 `321` 點）。
 pub const MIN_AUDIO_SAMPLES: usize = FRAME_LENGTH + 1 - FRAME_LENGTH / 2;
+
+/// 單一音訊檔案大小上限（100 MiB）。
+pub const MAX_AUDIO_FILE_BYTES: u64 = 100 * 1024 * 1024;
+/// 解碼並重採樣至 16 kHz 單聲道後的最大樣本數上限（30 分鐘）。
+pub const MAX_DECODED_AUDIO_SAMPLES: usize = 30 * 60 * SAMPLING_RATE as usize;
+/// 可接受的最低／最高來源取樣率（防止畸形 header 觸發異常升頻 OOM）。
+pub const MIN_AUDIO_SAMPLE_RATE: u32 = 1_000;
+pub const MAX_AUDIO_SAMPLE_RATE: u32 = 384_000;
 
 /// [`load_audio_as_16k_mono`] 支援解碼的音訊副檔名清單。
 pub const AUDIO_EXTENSIONS: &[&str] = &["wav", "mp3", "m4a", "aac", "mp4", "flac", "ogg", "oga"];
@@ -79,7 +88,10 @@ pub fn soft_tokens_for_samples(num_samples: usize) -> usize {
 /// 若尾端殘餘長度不超過 `overlap`（代表已被前一段完整覆蓋），則不額外產出冗餘片段；
 /// 短於單一 `window` 的音訊則直接回傳 `[(0, len)]`。
 pub fn segment_ranges(len: usize, window: usize, overlap: usize) -> Vec<(usize, usize)> {
-    assert!(window > overlap, "segment window must be larger than the overlap");
+    assert!(
+        window > overlap,
+        "segment window must be larger than the overlap"
+    );
     if len <= window {
         return vec![(0, len)];
     }
@@ -111,9 +123,15 @@ pub struct AudioEncoder {
 
 impl AudioEncoder {
     /// 從 ONNX 檔案載入音訊編碼器並預先建好 Hann 窗、HTK 濾波器與 512 點 FFT plan。
-    pub fn new<P: AsRef<Path>>(
+    pub fn new<P: AsRef<Path>>(model_path: P, env: &ort::environment::Environment) -> Result<Self> {
+        Self::new_with_threads(model_path, env, None)
+    }
+
+    /// 從 ONNX 檔案載入音訊編碼器，並可選指定 intra-op 執行緒數。
+    pub fn new_with_threads<P: AsRef<Path>>(
         model_path: P,
         env: &ort::environment::Environment,
+        intra_threads: Option<usize>,
     ) -> Result<Self> {
         let model_path = model_path.as_ref();
         if !model_path.exists() {
@@ -123,10 +141,18 @@ impl AudioEncoder {
             ));
         }
 
-        let session = Session::builder(env)
+        let mut builder = Session::builder(env)
             .map_err(|e| anyhow!("Failed to create SessionBuilder for audio: {e}"))?
             .with_auto_device(AutoDevicePolicy::PreferCPU)
             .map_err(|e| anyhow!("Failed to set audio device policy: {e}"))?
+            .with_inter_threads(1)
+            .map_err(|e| anyhow!("Failed to set audio inter-op threads: {e}"))?;
+        if let Some(threads) = intra_threads.filter(|&n| n > 0) {
+            builder = builder
+                .with_intra_threads(threads)
+                .map_err(|e| anyhow!("Failed to set audio intra-op threads: {e}"))?;
+        }
+        let session = builder
             .commit_from_file(model_path)
             .map_err(|e| anyhow!("Failed to load audio ONNX model: {e}"))?;
 
@@ -190,10 +216,7 @@ impl AudioEncoder {
         }
         let num_soft_tokens = t.min(MAX_AUDIO_SEQ_LENGTH);
 
-        let input_features = Array3::from_shape_vec(
-            (1, num_frames, NUM_MEL_BINS),
-            mel_spec,
-        )?;
+        let input_features = Array3::from_shape_vec((1, num_frames, NUM_MEL_BINS), mel_spec)?;
         let input_features_mask = Array2::from_elem((1, num_frames), true);
 
         let in_feat_val = Value::from_array(input_features)?;
@@ -247,9 +270,7 @@ impl AudioEncoder {
             for (j, &sample) in frame.iter().enumerate() {
                 buffer[j] = Complex::new(sample * self.hann_window[j], 0.0);
             }
-            for j in FRAME_LENGTH..FFT_LENGTH {
-                buffer[j] = Complex::new(0.0, 0.0);
-            }
+            buffer[FRAME_LENGTH..FFT_LENGTH].fill(Complex::new(0.0, 0.0));
 
             // FFT
             self.fft_plan.process(&mut buffer);
@@ -264,9 +285,9 @@ impl AudioEncoder {
             // Matrix multiplication with Mel Filterbank (1 x 257) @ (257 x 128)
             for m in 0..NUM_MEL_BINS {
                 let mut mel_energy = 0.0f32;
-                for f in 0..NUM_FREQ_BINS {
+                for (f, &mag) in mag_spec.iter().enumerate() {
                     let weight = self.mel_filters[f * NUM_MEL_BINS + m];
-                    mel_energy += mag_spec[f] * weight;
+                    mel_energy += mag * weight;
                 }
                 // log(mel_energy + mel_floor)
                 let log_mel = (mel_energy + MEL_FLOOR).ln();
@@ -347,12 +368,50 @@ pub fn load_audio_as_16k_mono<P: AsRef<Path>>(path: P) -> Result<Vec<f32>> {
 
 /// Load WAV file and convert to 16kHz mono float32
 pub fn load_wav_as_16k_mono<P: AsRef<Path>>(path: P) -> Result<Vec<f32>> {
+    let path = path.as_ref();
+    let file_len = std::fs::metadata(path)?.len();
+    if file_len > MAX_AUDIO_FILE_BYTES {
+        return Err(anyhow!(
+            "Audio file {} is too large ({file_len} bytes, max {MAX_AUDIO_FILE_BYTES} bytes)",
+            path.display()
+        ));
+    }
+
     let mut reader = WavReader::open(path)?;
     let spec = reader.spec();
+    if spec.channels == 0 {
+        return Err(anyhow!(
+            "Invalid WAV file {}: channel count is 0",
+            path.display()
+        ));
+    }
+    if !(MIN_AUDIO_SAMPLE_RATE..=MAX_AUDIO_SAMPLE_RATE).contains(&spec.sample_rate) {
+        return Err(anyhow!(
+            "Invalid WAV sample rate {} Hz in {} (expected {MIN_AUDIO_SAMPLE_RATE}..={MAX_AUDIO_SAMPLE_RATE})",
+            spec.sample_rate,
+            path.display()
+        ));
+    }
+    let frames = (reader.len() as usize) / spec.channels as usize;
+    let estimated_resampled = (frames as f64) * (SAMPLING_RATE as f64 / spec.sample_rate as f64);
+    if !estimated_resampled.is_finite() || estimated_resampled > MAX_DECODED_AUDIO_SAMPLES as f64 {
+        return Err(anyhow!(
+            "Decoded audio in {} exceeds maximum allowed duration ({} samples at {SAMPLING_RATE} Hz)",
+            path.display(),
+            MAX_DECODED_AUDIO_SAMPLES
+        ));
+    }
 
     let raw_samples: Vec<f32> = match spec.sample_format {
         hound::SampleFormat::Float => reader.samples::<f32>().map(|s| s.unwrap_or(0.0)).collect(),
         hound::SampleFormat::Int => {
+            if spec.bits_per_sample == 0 || spec.bits_per_sample > 32 {
+                return Err(anyhow!(
+                    "Unsupported WAV bits_per_sample {} in {}",
+                    spec.bits_per_sample,
+                    path.display()
+                ));
+            }
             let max_val = (1i64 << (spec.bits_per_sample - 1)) as f32;
             reader
                 .samples::<i32>()
@@ -361,7 +420,11 @@ pub fn load_wav_as_16k_mono<P: AsRef<Path>>(path: P) -> Result<Vec<f32>> {
         }
     };
 
-    Ok(to_16k_mono(raw_samples, spec.channels as usize, spec.sample_rate))
+    Ok(to_16k_mono(
+        raw_samples,
+        spec.channels as usize,
+        spec.sample_rate,
+    ))
 }
 
 /// Decode a compressed or container audio file (mp3, m4a/aac, flac, ogg/vorbis, ...) with symphonia.
@@ -373,6 +436,14 @@ fn decode_with_symphonia(path: &Path) -> Result<Vec<f32>> {
     use symphonia::core::io::MediaSourceStream;
     use symphonia::core::meta::MetadataOptions;
 
+    let file_len = std::fs::metadata(path)?.len();
+    if file_len > MAX_AUDIO_FILE_BYTES {
+        return Err(anyhow!(
+            "Audio file {} is too large ({file_len} bytes, max {MAX_AUDIO_FILE_BYTES} bytes)",
+            path.display()
+        ));
+    }
+
     let file = std::fs::File::open(path)
         .map_err(|e| anyhow!("Failed to open audio file {}: {e}", path.display()))?;
     let mss = MediaSourceStream::new(Box::new(file), Default::default());
@@ -382,7 +453,12 @@ fn decode_with_symphonia(path: &Path) -> Result<Vec<f32>> {
     }
 
     let mut format = symphonia::default::get_probe()
-        .probe(&hint, mss, FormatOptions::default(), MetadataOptions::default())
+        .probe(
+            &hint,
+            mss,
+            FormatOptions::default(),
+            MetadataOptions::default(),
+        )
         .map_err(|e| anyhow!("Unsupported or corrupt audio file {}: {e}", path.display()))?;
     let track = format
         .default_track(TrackType::Audio)
@@ -406,7 +482,12 @@ fn decode_with_symphonia(path: &Path) -> Result<Vec<f32>> {
             Ok(Some(p)) => p,
             Ok(None) => break,
             Err(SymError::IoError(e)) if e.kind() == std::io::ErrorKind::UnexpectedEof => break,
-            Err(e) => return Err(anyhow!("Failed to read audio packet from {}: {e}", path.display())),
+            Err(e) => {
+                return Err(anyhow!(
+                    "Failed to read audio packet from {}: {e}",
+                    path.display()
+                ));
+            }
         };
         if packet.track_id != track_id {
             continue;
@@ -415,6 +496,13 @@ fn decode_with_symphonia(path: &Path) -> Result<Vec<f32>> {
             Ok(buf) => {
                 let channels = buf.spec().channels().count();
                 let rate = buf.spec().rate();
+                if channels == 0 || !(MIN_AUDIO_SAMPLE_RATE..=MAX_AUDIO_SAMPLE_RATE).contains(&rate)
+                {
+                    return Err(anyhow!(
+                        "Invalid decoded audio format in {}: channels={channels}, rate={rate}",
+                        path.display()
+                    ));
+                }
                 match spec {
                     None => spec = Some((channels, rate)),
                     Some(s) if s != (channels, rate) => {
@@ -429,6 +517,14 @@ fn decode_with_symphonia(path: &Path) -> Result<Vec<f32>> {
                 }
                 packet_buf.resize(buf.samples_interleaved(), 0.0);
                 buf.copy_to_slice_interleaved(&mut packet_buf);
+                let new_frames = (interleaved.len() + packet_buf.len()) / channels;
+                let projected = (new_frames as f64) * (SAMPLING_RATE as f64 / rate as f64);
+                if !projected.is_finite() || projected > MAX_DECODED_AUDIO_SAMPLES as f64 {
+                    return Err(anyhow!(
+                        "Decoded audio in {} exceeds maximum allowed duration ({MAX_DECODED_AUDIO_SAMPLES} samples at {SAMPLING_RATE} Hz)",
+                        path.display()
+                    ));
+                }
                 interleaved.extend_from_slice(&packet_buf);
             }
             // Skip corrupt packets, as players do.
@@ -444,6 +540,9 @@ fn decode_with_symphonia(path: &Path) -> Result<Vec<f32>> {
 
 /// 將多聲道交錯（interleaved）PCM 混音為單聲道，再以線性插值重採樣至 16 kHz。
 pub fn to_16k_mono(interleaved: Vec<f32>, channels: usize, sample_rate: u32) -> Vec<f32> {
+    if channels == 0 || sample_rate == 0 {
+        return Vec::new();
+    }
     let mono_samples = if channels > 1 {
         interleaved
             .chunks_exact(channels)

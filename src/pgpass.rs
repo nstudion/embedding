@@ -13,8 +13,8 @@
 //! - Unix socket 連線（或未指定主機）會比對 `localhost`。
 
 use anyhow::{Context, Result};
-use postgres::config::Host;
 use postgres::Config;
+use postgres::config::Host;
 use std::path::{Path, PathBuf};
 
 const DEFAULT_PORT: u16 = 5432;
@@ -62,8 +62,16 @@ pub fn conn_target(config: &Config) -> ConnTarget {
         .or_else(|| std::env::var("USERNAME").ok())
         .unwrap_or_default();
     // PostgreSQL 預設資料庫名稱與使用者名稱相同。
-    let database = config.get_dbname().map(str::to_string).unwrap_or_else(|| user.clone());
-    ConnTarget { host, port, database, user }
+    let database = config
+        .get_dbname()
+        .map(str::to_string)
+        .unwrap_or_else(|| user.clone());
+    ConnTarget {
+        host,
+        port,
+        database,
+        user,
+    }
 }
 
 fn password_file_path() -> Option<PathBuf> {
@@ -95,8 +103,8 @@ pub fn read_password_file(path: &Path, target: &ConnTarget) -> Result<Option<Str
             return Ok(None);
         }
     }
-    let content = std::fs::read_to_string(path)
-        .with_context(|| format!("Cannot read {}", path.display()))?;
+    let content =
+        std::fs::read_to_string(path).with_context(|| format!("Cannot read {}", path.display()))?;
     Ok(lookup(&content, target))
 }
 

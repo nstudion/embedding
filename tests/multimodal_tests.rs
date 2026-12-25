@@ -11,10 +11,7 @@ fn test_task_type_prefixes() {
         TaskType::SearchQuery.prompt_prefix(),
         "task: search result | query: "
     );
-    assert_eq!(
-        TaskType::Document.prompt_prefix(),
-        "title: none | text: "
-    );
+    assert_eq!(TaskType::Document.prompt_prefix(), "title: none | text: ");
     assert_eq!(
         TaskType::SentenceSimilarity.prompt_prefix(),
         "task: sentence similarity | query: "
@@ -77,7 +74,7 @@ fn test_htk_mel_filterbank() {
 
     // Filterbank values must be in [0.0, 1.0]
     for &val in &bank {
-        assert!(val >= 0.0 && val <= 1.0);
+        assert!((0.0..=1.0).contains(&val));
     }
 }
 
@@ -115,9 +112,17 @@ fn test_vector_store() {
 
 #[test]
 fn test_max_audio_samples_matches_token_limit() {
-    use embedding_gemma_2::audio::{soft_tokens_for_samples, MAX_AUDIO_SAMPLES, MAX_AUDIO_SEQ_LENGTH};
-    assert_eq!(soft_tokens_for_samples(MAX_AUDIO_SAMPLES), MAX_AUDIO_SEQ_LENGTH);
-    assert_eq!(soft_tokens_for_samples(MAX_AUDIO_SAMPLES + 1), MAX_AUDIO_SEQ_LENGTH + 1);
+    use embedding_gemma_2::audio::{
+        MAX_AUDIO_SAMPLES, MAX_AUDIO_SEQ_LENGTH, soft_tokens_for_samples,
+    };
+    assert_eq!(
+        soft_tokens_for_samples(MAX_AUDIO_SAMPLES),
+        MAX_AUDIO_SEQ_LENGTH
+    );
+    assert_eq!(
+        soft_tokens_for_samples(MAX_AUDIO_SAMPLES + 1),
+        MAX_AUDIO_SEQ_LENGTH + 1
+    );
 }
 
 #[test]
@@ -127,10 +132,16 @@ fn test_segment_ranges() {
     assert_eq!(segment_ranges(50, 100, 10), vec![(0, 50)]);
     assert_eq!(segment_ranges(100, 100, 10), vec![(0, 100)]);
     // Step 90; the last window is clipped to the end.
-    assert_eq!(segment_ranges(250, 100, 10), vec![(0, 100), (90, 190), (180, 250)]);
+    assert_eq!(
+        segment_ranges(250, 100, 10),
+        vec![(0, 100), (90, 190), (180, 250)]
+    );
     // A tail no longer than the overlap is already covered and gets no window of its own.
     assert_eq!(segment_ranges(190, 100, 10), vec![(0, 100), (90, 190)]);
-    assert_eq!(segment_ranges(195, 100, 10), vec![(0, 100), (90, 190), (180, 195)]);
+    assert_eq!(
+        segment_ranges(195, 100, 10),
+        vec![(0, 100), (90, 190), (180, 195)]
+    );
     // Every sample is covered and no window exceeds the limit.
     for len in [1, 99, 101, 1000, 12345] {
         let r = segment_ranges(len, 100, 10);
@@ -155,7 +166,10 @@ fn test_is_audio_path() {
 fn test_to_16k_mono() {
     use embedding_gemma_2::audio::to_16k_mono;
     // Stereo down-mix.
-    assert_eq!(to_16k_mono(vec![1.0, 0.0, 0.5, 0.5], 2, 16000), vec![0.5, 0.5]);
+    assert_eq!(
+        to_16k_mono(vec![1.0, 0.0, 0.5, 0.5], 2, 16000),
+        vec![0.5, 0.5]
+    );
     // 32 kHz -> 16 kHz halves the length.
     assert_eq!(to_16k_mono(vec![0.0; 3200], 1, 32000).len(), 1600);
     assert!(to_16k_mono(Vec::new(), 1, 44100).is_empty());
@@ -171,7 +185,82 @@ fn test_decode_compressed_audio_matches_wav() {
     // AAC adds ~2k samples of encoder priming/padding that symphonia does not trim for
     // afconvert output, so allow up to 0.25 s of length slack.
     let diff = wav.len().abs_diff(m4a.len());
-    assert!(diff < 16000 / 4, "wav {} vs m4a {} samples", wav.len(), m4a.len());
+    assert!(
+        diff < 16000 / 4,
+        "wav {} vs m4a {} samples",
+        wav.len(),
+        m4a.len()
+    );
     let rms = |x: &[f32]| (x.iter().map(|v| v * v).sum::<f32>() / x.len() as f32).sqrt();
     assert!((rms(&wav) - rms(&m4a)).abs() < 0.05);
+}
+
+#[test]
+fn test_malformed_wav_rejected_without_panic_or_oom() {
+    use embedding_gemma_2::audio::{load_wav_as_16k_mono, to_16k_mono};
+
+    fn write_wav(
+        path: &std::path::Path,
+        channels: u16,
+        sample_rate: u32,
+        bits_per_sample: u16,
+        data: &[u8],
+    ) {
+        let block_align = channels.saturating_mul(bits_per_sample / 8).max(1);
+        let byte_rate = sample_rate.saturating_mul(block_align as u32);
+        let mut buf = Vec::with_capacity(44 + data.len());
+        buf.extend_from_slice(b"RIFF");
+        buf.extend_from_slice(&(36u32 + data.len() as u32).to_le_bytes());
+        buf.extend_from_slice(b"WAVE");
+        buf.extend_from_slice(b"fmt ");
+        buf.extend_from_slice(&16u32.to_le_bytes());
+        buf.extend_from_slice(&1u16.to_le_bytes()); // PCM
+        buf.extend_from_slice(&channels.to_le_bytes());
+        buf.extend_from_slice(&sample_rate.to_le_bytes());
+        buf.extend_from_slice(&byte_rate.to_le_bytes());
+        buf.extend_from_slice(&block_align.to_le_bytes());
+        buf.extend_from_slice(&bits_per_sample.to_le_bytes());
+        buf.extend_from_slice(b"data");
+        buf.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        buf.extend_from_slice(data);
+        std::fs::write(path, buf).unwrap();
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    for (name, ch, sr, bits) in [
+        ("zero_rate.wav", 1, 0, 16),
+        ("upsample_bomb.wav", 1, 1, 16),
+        ("zero_ch.wav", 0, 16000, 16),
+        ("zero_bits.wav", 1, 16000, 0),
+    ] {
+        let p = tmp.path().join(name);
+        write_wav(&p, ch, sr, bits, &[0u8; 64]);
+        assert!(
+            load_wav_as_16k_mono(&p).is_err(),
+            "{name} should return Err"
+        );
+    }
+
+    assert!(to_16k_mono(vec![0.1, 0.2], 0, 16000).is_empty());
+    assert!(to_16k_mono(vec![0.1, 0.2], 1, 0).is_empty());
+}
+
+#[test]
+fn test_sanitize_multimodal_tokens() {
+    use embedding_gemma_2::sanitize_multimodal_tokens;
+
+    let raw = "note with <|image|>, <|audio|>, <|video|>, <|image>, <image|>, <|audio>, <audio|>";
+    let clean = sanitize_multimodal_tokens(raw);
+    for tok in [
+        "<|image|>",
+        "<|audio|>",
+        "<|video|>",
+        "<|image>",
+        "<image|>",
+        "<|audio>",
+        "<audio|>",
+    ] {
+        assert!(!clean.contains(tok), "still contains {tok}: {clean}");
+    }
+    assert!(clean.contains("note with"));
 }
