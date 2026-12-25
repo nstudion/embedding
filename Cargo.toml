@@ -31,7 +31,7 @@ serde_json = "1.0.154"
 symphonia = { version = "0.6.1", default-features = false, features = ["mp3", "aac", "isomp4", "flac", "ogg", "vorbis", "pcm", "wav", "adpcm"] }
 tempfile = "3.27.0"
 tokenizers = "0.21.0"
-tokio = { version = "1", features = ["rt-multi-thread", "net", "time", "sync"] }
+tokio = { version = "1", features = ["rt-multi-thread", "net", "time", "sync", "signal"] }
 walkdir = "2.5.0"
 
 [features]

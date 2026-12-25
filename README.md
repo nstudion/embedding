@@ -41,7 +41,8 @@
 ```
 embedding-gemma-2/
 ├── scripts/
-│   └── download_models.sh       # 自動自 Hugging Face 下載 Q4 模型腳本
+│   ├── download_models.sh       # 自動自 Hugging Face 下載並校驗 Q4 模型腳本
+│   └── init_db.sql              # PostgreSQL 資料庫、最小權限角色與 vector / pg_trgm 擴充初始化腳本
 ├── models/                      # 存放 ONNX 模型與分詞器檔案
 │   ├── model_q4.onnx            # 語言主幹 ONNX 計算圖 (約 479KB)
 │   ├── model_q4.onnx_data       # 語言主幹 Q4 量化權重 (約 166MB)
@@ -235,8 +236,30 @@ brew services start postgresql@18
 createdb egm
 ```
 
+Ubuntu / Debian 安裝：
+
 ```bash
-export PGVECTOR_URL="postgres://localhost/egm"   # 其他主機：postgres://user@host:5432/mydb
+sudo apt-get update
+sudo apt-get install -y postgresql-18-pgvector postgresql-contrib
+```
+
+使用初始化腳本建立最小權限帳號、資料庫並啟用 `vector` 與 `pg_trgm`（若連線帳號非 superuser，建議先由 superuser 執行一次）：
+
+```bash
+sudo -u postgres psql -v egm_password='CHANGE_ME_STRONG_PASSWORD' < scripts/init_db.sql
+
+# 若改走 TCP 密碼驗證（例如 macOS / 遠端主機）：
+# psql -h 127.0.0.1 -U postgres -v egm_password='CHANGE_ME_STRONG_PASSWORD' -f scripts/init_db.sql
+
+# 可選自訂資料庫與帳號名稱：
+# sudo -u postgres psql -v egm_db=my_egm -v egm_user=my_user -v egm_password='CHANGE_ME' < scripts/init_db.sql
+```
+
+```bash
+export PGVECTOR_URL="postgres://egm_app@localhost:5432/egm"   # 密碼放 ~/.pgpass，勿寫在 URL
+
+# 執行真實 pgvector 整合測試（共 5 支測試）
+PGVECTOR_TEST_URL="$PGVECTOR_URL" cargo test --test pg_store_tests -- --nocapture
 
 # 建立索引（增量更新，規則同上；--reset 會先刪掉資料表再重建）
 cargo run --release -- index --dir docs --table embeddings [--dimension 256] [--reset]
@@ -345,6 +368,7 @@ curl -s -H "$H" -X POST http://127.0.0.1:8787/v1/index
 - **一定要 token**：即使只聽本機，瀏覽器裡任何網頁都能對 `localhost` 發請求，所以 `/v1/*` 都要 `Authorization: Bearer <token>`（比對採固定時間）。
 - **檢查 Host header**：`/v1/*` 必須是 `localhost`、`127.0.0.1`、`[::1]`，或 `--allowed-host` 明確加入的名稱，擋掉 DNS rebinding 攻擊；`GET /health` 豁免 `Host` 檢查（方便 K8s kubelet Pod IP 探針），且若推論 worker 退出會回 `503`。
 - 不送 CORS header，瀏覽器跨網域讀不到回應。
+- 限制同時最大 TCP 連線數（預設 `128`，超限立即丟棄）與有界 worker 佇列（預設 `16`，滿載回 `503`），並監聽 `SIGINT` / `SIGTERM` 執行優雅關閉（預設寬限 `10s`）。
 - 請求依序處理（模型一次處理一個請求）。
 
 ### 4.4 Docker

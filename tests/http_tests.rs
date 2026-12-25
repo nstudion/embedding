@@ -878,3 +878,143 @@ fn test_queued_timed_out_request_is_skipped() {
     let _ = shutdown.send(());
     handle.join().unwrap();
 }
+
+#[test]
+fn test_max_connections_caps_concurrent_sockets() {
+    let s = ApiServer::new_embed_only(Fake, TOKEN).unwrap();
+    let cfg = ServeConfig {
+        max_connections: 2,
+        header_read_timeout: Duration::from_secs(2),
+        ..ServeConfig::default()
+    };
+    let (port, shutdown, handle) = spawn_server(s, cfg);
+
+    let idle1 = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+    let idle2 = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+    std::thread::sleep(Duration::from_millis(40));
+
+    // Third concurrent connection must be dropped immediately without a 200 response.
+    let mut rejected = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+    rejected
+        .set_read_timeout(Some(Duration::from_millis(500)))
+        .unwrap();
+    let _ = rejected.write_all(
+        format!("GET /health HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n")
+            .as_bytes(),
+    );
+    let mut buf = String::new();
+    let _ = rejected.read_to_string(&mut buf);
+    assert!(
+        !buf.starts_with("HTTP/1.1 200"),
+        "expected 3rd connection to be rejected, got: {buf}"
+    );
+
+    // Dropping one idle connection frees a slot so /health works again.
+    drop(idle1);
+    std::thread::sleep(Duration::from_millis(40));
+    let (status, _) = raw_request(
+        port,
+        &format!("GET /health HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"),
+    );
+    assert_eq!(status, 200);
+
+    drop(idle2);
+    let _ = shutdown.send(());
+    handle.join().unwrap();
+}
+
+#[test]
+fn test_graceful_shutdown_drains_in_flight_request() {
+    struct DrainSlowFake;
+    impl Embedder for DrainSlowFake {
+        fn embed_query(&mut self, _: &str, dim: usize) -> Result<Vec<f32>> {
+            Ok(vec![0.0; dim])
+        }
+        fn embed_text(
+            &mut self,
+            _: &str,
+            _: TaskType,
+            _: Option<&str>,
+            dim: usize,
+        ) -> Result<Vec<f32>> {
+            std::thread::sleep(Duration::from_millis(200));
+            Ok(vec![1.0; dim])
+        }
+        fn embed_file(&mut self, _: &Path, dim: usize) -> Result<Vec<f32>> {
+            Ok(vec![0.0; dim])
+        }
+        fn embed_source(
+            &mut self,
+            _: &SourceFile,
+            _: EmbedOptions,
+        ) -> Result<Embedded, EmbedError> {
+            Ok(Embedded::Docs(Vec::new()))
+        }
+    }
+
+    let s = ApiServer::new_embed_only(DrainSlowFake, TOKEN).unwrap();
+    let cfg = ServeConfig {
+        shutdown_grace_period: Duration::from_secs(2),
+        ..ServeConfig::default()
+    };
+    let (port, shutdown, handle) = spawn_server(s, cfg);
+
+    let req_thread = std::thread::spawn(move || {
+        let payload = r#"{"text":"drain me"}"#;
+        raw_request(
+            port,
+            &format!(
+                "POST /v1/embed HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {TOKEN}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+                payload.len()
+            ),
+        )
+    });
+
+    std::thread::sleep(Duration::from_millis(40));
+    let _ = shutdown.send(());
+
+    let (status, _) = req_thread.join().unwrap();
+    assert_eq!(
+        status, 200,
+        "in-flight request should complete during graceful shutdown"
+    );
+    handle.join().unwrap();
+}
+
+#[test]
+fn test_graceful_shutdown_closes_idle_keep_alive_immediately() {
+    let s = ApiServer::new_embed_only(Fake, TOKEN).unwrap();
+    let cfg = ServeConfig {
+        shutdown_grace_period: Duration::from_secs(5),
+        ..ServeConfig::default()
+    };
+    let (port, shutdown, handle) = spawn_server(s, cfg);
+
+    let mut stream = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+    stream
+        .write_all(
+            format!(
+                "GET /health HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: keep-alive\r\n\r\n"
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+
+    // Read headers and body without closing the keep-alive socket.
+    let mut buf = [0u8; 1024];
+    let n = stream.read(&mut buf).unwrap();
+    let resp = String::from_utf8_lossy(&buf[..n]);
+    assert!(resp.starts_with("HTTP/1.1 200"), "unexpected: {resp}");
+
+    let t0 = Instant::now();
+    let _ = shutdown.send(());
+    handle.join().unwrap();
+    assert!(
+        t0.elapsed() < Duration::from_millis(500),
+        "idle keep-alive delayed shutdown: {:?}",
+        t0.elapsed()
+    );
+}

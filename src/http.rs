@@ -39,10 +39,11 @@ use hyper::server::conn::http1;
 use hyper_util::rt::{TokioIo, TokioTimer};
 use hyper_util::service::TowerToHyperService;
 use serde_json::{Value, json};
+use std::future::Future;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{Semaphore, mpsc, oneshot, watch};
 
 use crate::mcp::{Embedder, McpServer, ToolError};
 use crate::model::{BASE_EMBEDDING_DIM, MODEL_ID, TokenLimitExceeded};
@@ -53,7 +54,7 @@ pub const DEFAULT_LISTEN: &str = "127.0.0.1:8787";
 /// 單筆 HTTP 請求 body 最大上限（1 MiB），防止大量 payload 耗盡記憶體。
 pub const MAX_BODY_BYTES: usize = 1024 * 1024;
 
-/// HTTP 伺服器逾時與佇列背壓設定。
+/// HTTP 伺服器逾時、連線數上限與佇列背壓設定。
 #[derive(Debug, Clone, Copy)]
 pub struct ServeConfig {
     /// 等待 HTTP request headers 完成的最大時間。
@@ -64,6 +65,10 @@ pub struct ServeConfig {
     pub request_timeout: Duration,
     /// worker 執行緒前方有界佇列的最大請求數（滿載直接回 `503`）。
     pub max_queue_depth: usize,
+    /// 同時允許的最大 TCP 連線數（超過時立即丟棄連線，防止連線洪水耗盡 FD／記憶體）。
+    pub max_connections: usize,
+    /// 收到關閉訊號後等待進行中連線結束的寬限時間。
+    pub shutdown_grace_period: Duration,
 }
 
 impl Default for ServeConfig {
@@ -73,6 +78,8 @@ impl Default for ServeConfig {
             body_read_timeout: Duration::from_secs(10),
             request_timeout: Duration::from_secs(120),
             max_queue_depth: 16,
+            max_connections: 128,
+            shutdown_grace_period: Duration::from_secs(10),
         }
     }
 }
@@ -362,15 +369,14 @@ impl<E: Embedder> ApiServer<E> {
         authorized_with_hash(&self.token_hash, header)
     }
 
-    /// 綁定 `addr` 並啟動 HTTP/1.1 伺服器（阻塞至行程結束）。
+    /// 綁定 `addr` 並啟動 HTTP/1.1 伺服器（監聽 `SIGINT` / `SIGTERM` 執行優雅關閉）。
     pub fn serve_addr(self, addr: SocketAddr, config: ServeConfig) -> Result<()>
     where
         E: Send + 'static,
     {
         let listener = std::net::TcpListener::bind(addr)
             .with_context(|| format!("Failed to listen on {addr}"))?;
-        let (_tx, rx) = oneshot::channel();
-        self.serve_listener(listener, config, rx)
+        self.serve_inner(listener, config, shutdown_signal())
     }
 
     /// 使用既有的 `std::net::TcpListener` 啟動 `axum` 伺服器，支援優雅關閉訊號。
@@ -378,13 +384,28 @@ impl<E: Embedder> ApiServer<E> {
     /// 推論與資料庫操作會移交至獨立 OS worker thread（不在 Tokio runtime 內執行），
     /// 確保同步 `postgres` 客戶端安全且 `GET /health` 永不被推論阻塞。
     pub fn serve_listener(
-        mut self,
+        self,
         listener: std::net::TcpListener,
         config: ServeConfig,
-        mut shutdown: oneshot::Receiver<()>,
+        shutdown: oneshot::Receiver<()>,
     ) -> Result<()>
     where
         E: Send + 'static,
+    {
+        self.serve_inner(listener, config, async move {
+            let _ = shutdown.await;
+        })
+    }
+
+    fn serve_inner<F>(
+        mut self,
+        listener: std::net::TcpListener,
+        config: ServeConfig,
+        shutdown: F,
+    ) -> Result<()>
+    where
+        E: Send + 'static,
+        F: Future<Output = ()> + Send + 'static,
     {
         listener
             .set_nonblocking(true)
@@ -394,6 +415,7 @@ impl<E: Embedder> ApiServer<E> {
         let token_hash = self.token_hash;
         let allowed_hosts = self.allowed_hosts.clone();
         let queue_depth = config.max_queue_depth.max(1);
+        let max_conns = config.max_connections.max(1);
         let (worker_tx, mut worker_rx) =
             mpsc::channel::<(OwnedApiRequest, oneshot::Sender<ApiResponse>)>(queue_depth);
 
@@ -430,6 +452,9 @@ impl<E: Embedder> ApiServer<E> {
             let listener = tokio::net::TcpListener::from_std(listener)
                 .context("Failed to convert TCP listener to Tokio")?;
             let app = Router::new().fallback(handle_http).with_state(state);
+            let conn_sem = Arc::new(Semaphore::new(max_conns));
+            let (conn_shutdown_tx, conn_shutdown_rx) = watch::channel(false);
+            tokio::pin!(shutdown);
 
             loop {
                 tokio::select! {
@@ -442,15 +467,43 @@ impl<E: Embedder> ApiServer<E> {
                                 continue;
                             }
                         };
+                        let permit = match conn_sem.clone().try_acquire_owned() {
+                            Ok(p) => p,
+                            Err(_) => {
+                                eprintln!("[api] connection rejected: max_connections ({max_conns}) reached");
+                                drop(stream);
+                                continue;
+                            }
+                        };
                         let svc = TowerToHyperService::new(app.clone());
                         let header_timeout = config.header_read_timeout;
+                        let mut shutdown_rx = conn_shutdown_rx.clone();
                         tokio::spawn(async move {
+                            let _permit = permit;
                             let io = TokioIo::new(stream);
                             let mut builder = http1::Builder::new();
                             builder
                                 .timer(TokioTimer::new())
                                 .header_read_timeout(header_timeout);
-                            if let Err(e) = builder.serve_connection(io, svc).await {
+                            let conn = builder.serve_connection(io, svc);
+                            tokio::pin!(conn);
+                            let result = tokio::select! {
+                                res = conn.as_mut() => res,
+                                _ = async {
+                                    loop {
+                                        if *shutdown_rx.borrow_and_update() {
+                                            break;
+                                        }
+                                        if shutdown_rx.changed().await.is_err() {
+                                            break;
+                                        }
+                                    }
+                                } => {
+                                    conn.as_mut().graceful_shutdown();
+                                    conn.await
+                                }
+                            };
+                            if let Err(e) = result {
                                 let msg = e.to_string();
                                 if !msg.contains("connection closed before message completed") {
                                     eprintln!("[api] connection error: {msg}");
@@ -460,12 +513,55 @@ impl<E: Embedder> ApiServer<E> {
                     }
                 }
             }
+
+            // Stop accepting new sockets, signal hyper to close idle keep-alive connections,
+            // and wait up to `shutdown_grace_period` for in-flight requests to drain.
+            drop(listener);
+            drop(app);
+            let _ = conn_shutdown_tx.send(true);
+            if tokio::time::timeout(
+                config.shutdown_grace_period,
+                conn_sem.acquire_many(max_conns as u32),
+            )
+            .await
+            .is_err()
+            {
+                eprintln!(
+                    "[api] shutdown grace period ({:?}) elapsed with connections still active",
+                    config.shutdown_grace_period
+                );
+            }
             Ok::<(), anyhow::Error>(())
         });
 
-        drop(runtime);
+        runtime.shutdown_timeout(Duration::from_secs(1));
         let _ = worker.join();
         serve_result
+    }
+}
+
+async fn shutdown_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        let mut sigterm = match signal(SignalKind::terminate()) {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("[api] failed to install SIGTERM handler: {e}");
+                let _ = tokio::signal::ctrl_c().await;
+                return;
+            }
+        };
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {}
+            _ = sigterm.recv() => {}
+        }
+        eprintln!("[api] shutdown signal received, draining in-flight requests...");
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+        eprintln!("[api] shutdown signal received, draining in-flight requests...");
     }
 }
 
