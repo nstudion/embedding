@@ -1,0 +1,14 @@
+# Keep the build context small and free of secrets / personal data.
+target/
+models/
+docs/
+tests/
+.git/
+*.json
+.*.tmp-*
+.env
+.env.*
+*.log
+.DS_Store
+.idea/
+.vscode/

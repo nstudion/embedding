@@ -1,11 +1,7 @@
-//! PostgreSQL + pgvector backend for the vector store.
+//! PostgreSQL + `pgvector` 後端儲存（給筆記 RAG 使用，**`nstudion-sre-agent` 不複用此表**）。
 //!
-//! Mirrors the API of the in-memory [`VectorStore`](crate::vector_store::VectorStore)
-//! (`add`, `add_batch`, `search`, `len`, `dimension`) but persists documents in a
-//! table with a `vector(N)` column and an HNSW index using cosine distance.
-//!
-//! Table layout (created on demand):
-//! ```sql
+//! ## 資料表結構與索引
+//! ```text
 //! CREATE TABLE <table> (
 //!     id        TEXT PRIMARY KEY,
 //!     title     TEXT,
@@ -13,8 +9,14 @@
 //!     metadata  JSONB NOT NULL DEFAULT '{}',
 //!     embedding vector(<dimension>) NOT NULL
 //! );
-//! CREATE INDEX ... USING hnsw (embedding vector_cosine_ops);
+//! -- 1. 餘弦距離 HNSW 向量索引 (vector_cosine_ops)
+//! -- 2. metadata->>'file_path' 表達式索引（加速增量索引依檔案路徑整批刪除）
+//! -- 3. lower(title || ' ' || content) 的 pg_trgm GIN 索引（加速 3 字以上 LIKE 過濾）
 //! ```
+//!
+//! 注意：在 `nstudion-sre-agent`（ADR-0004）中，歷史故障記憶 `incidents` 有專屬欄位
+//! （`outcome`、`superseded_by`、`source`、`tsvector('simple')`）與 Go 層評分邏輯，
+//! 因此只把本專案當成無狀態 Embedding 微服務，而不使用本檔的資料表。
 
 use anyhow::{anyhow, Context, Result};
 use pgvector::Vector;
@@ -27,17 +29,16 @@ use crate::vector_store::{Document, SearchResult};
 
 pub const DEFAULT_TABLE: &str = "embeddings";
 
-/// Advisory lock key that serializes schema setup (extension, table, indexes) across
-/// connections; `CREATE ... IF NOT EXISTS` is not safe under concurrency.
+/// 交易層級的 Advisory Lock key：序列化建表／啟用擴充 DDL，防止多連線併發跑 `CREATE ... IF NOT EXISTS` 時競態失敗。
 const SETUP_LOCK_KEY: i64 = 0x6567_6d5f_7365_7475; // "egm_setu"
 
-/// pgvector's HNSW index supports at most 2000 dimensions for `vector`.
+/// pgvector 的 `vector` 型別建立 HNSW 索引的最大維度上限。
 const HNSW_MAX_DIMENSION: usize = 2000;
-/// pgvector's default `hnsw.ef_search`; HNSW scans return at most this many rows.
+/// pgvector 預設的 `hnsw.ef_search`；查詢時會依 `top_k` 動態拉高，避免結果被截少。
 const HNSW_DEFAULT_EF_SEARCH: usize = 40;
 const HNSW_MAX_EF_SEARCH: usize = 1000;
 
-/// Vector store backed by PostgreSQL with the pgvector extension.
+/// 基於 PostgreSQL + `pgvector` 的向量與關鍵字儲存庫。
 pub struct PgVectorStore {
     client: Client,
     table: String,
@@ -45,16 +46,12 @@ pub struct PgVectorStore {
 }
 
 impl PgVectorStore {
-    /// Connect and make sure the table exists with the given dimension.
-    ///
-    /// Creates the `vector` extension, the table and the HNSW index if missing.
-    /// Fails if the table already exists with a different embedding dimension.
+    /// 連線並確保資料表、HNSW 与 `pg_trgm` 索引存在；若既有資料表維度與指定不符則回傳錯誤。
     pub fn connect(url: &str, table: &str, dimension: usize) -> Result<Self> {
         Self::setup(url, table, dimension, false)
     }
 
-    /// Shared body of `connect` / `reset`: all DDL runs in one transaction holding
-    /// [`SETUP_LOCK_KEY`], so concurrent first-time connects don't race.
+    /// `connect` 與 `reset` 共用的建置流程：整段 DDL 包在單一交易並持有 `SETUP_LOCK_KEY` 鎖。
     fn setup(url: &str, table: &str, dimension: usize, drop_first: bool) -> Result<Self> {
         validate_identifier(table)?;
         if dimension == 0 {
@@ -95,7 +92,7 @@ impl PgVectorStore {
         })
     }
 
-    /// Connect to an existing table, reading its dimension from the column type.
+    /// 連線至既有的資料表，並從 `pg_attribute.atttypmod` 自動讀取 `vector(N)` 的維度 `N`。
     pub fn open(url: &str, table: &str) -> Result<Self> {
         validate_identifier(table)?;
         let mut client = connect_client(url)?;
@@ -156,11 +153,9 @@ impl PgVectorStore {
         Ok(self.len()? == 0)
     }
 
-    /// Top-K search by cosine similarity. `score` is `1 - cosine_distance`,
-    /// matching the in-memory store's cosine similarity.
+    /// 依餘弦相似度執行 Top-K 檢索（回傳 `1 - (embedding <=> $1)` 與記憶體版分數語意一致）。
     ///
-    /// The HNSW index is approximate; `hnsw.ef_search` is raised to `top_k`
-    /// (capped at 1000) so the scan can return up to `top_k` rows.
+    /// 每次查詢會在區域交易中設定 `SET LOCAL hnsw.ef_search`，確保至少能掃回 `top_k` 筆（上限 1000）。
     pub fn search(&mut self, query_embedding: &[f32], top_k: usize) -> Result<Vec<SearchResult>> {
         if top_k == 0 {
             return Ok(Vec::new());
@@ -189,10 +184,9 @@ impl PgVectorStore {
             .collect()
     }
 
-    /// Keyword search with the rules of [`crate::search`]: a document must contain at least
-    /// `min_matched_terms` of `terms` in lowercased `title || ' ' || content`; rank by
-    /// distinct terms matched, then occurrences. The `LIKE ANY` filter can use the
-    /// `pg_trgm` GIN index (for terms of 3+ characters).
+    /// 以 SQL 重現與 [`crate::search::keyword_search_docs`] 完全一致的關鍵字比對與排序規則。
+    ///
+    /// 先用 `LIKE ANY(...)` 觸發 `pg_trgm` GIN 索引過濾候選，再用 `strpos` / `replace` 精算相異詞數與出現次數。
     pub fn keyword_search(&mut self, terms: &[String], limit: usize) -> Result<Vec<SearchResult>> {
         let terms: Vec<String> = terms.iter().filter(|t| !t.is_empty()).cloned().collect();
         if terms.is_empty() || limit == 0 {
@@ -252,9 +246,9 @@ fn connect_client(url: &str) -> Result<Client> {
     })
 }
 
-/// Read the `vector(N)` dimension of `<table>.embedding`, or `None` if the table is missing.
+/// 從 PostgreSQL 系統目錄 `pg_attribute.atttypmod` 讀取 `vector(N)` 的宣告維度 `N`；表不存在回 `None`。
 fn existing_dimension(client: &mut impl GenericClient, table: &str) -> Result<Option<usize>> {
-    // For pgvector's `vector` type, atttypmod holds the declared dimension (-1 if unconstrained).
+    // pgvector 的 `vector(N)` 會把 N 存在 atttypmod（未指定維度則是 -1）。
     let row = client.query_opt(
         "SELECT a.atttypmod FROM pg_attribute a \
          WHERE a.attrelid = to_regclass($1) AND a.attname = 'embedding' AND NOT a.attisdropped",
@@ -420,10 +414,10 @@ impl IndexStore for PgVectorStore {
     }
 }
 
-/// Postgres truncates identifiers at 63 bytes; keep room for the `_embedding_hnsw` index suffix.
+/// PostgreSQL 識別字上限為 63 bytes，此處限制表名最長 48 字元以保留索引名稱後綴空間（如 `_embedding_hnsw`）。
 pub const MAX_TABLE_NAME_LEN: usize = 48;
 
-/// Table names are interpolated into SQL, so restrict them to plain identifiers.
+/// 因表名會直接內插進 SQL，強制驗證僅允許英數字與底線且不可數字開頭（防 SQL injection）。
 pub fn validate_identifier(name: &str) -> Result<()> {
     let mut chars = name.chars();
     let valid_start = chars

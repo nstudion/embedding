@@ -1,3 +1,8 @@
+//! 輕量純記憶體向量儲存庫（JSON 檔案持久化），支援暴力 Top-K 餘弦相似度檢索。
+//!
+//! 實作 [`crate::indexer::IndexStore`]（增量替換／刪除）與 [`crate::search::SearchBackend`]
+//! （向量 + 關鍵字檢索），適合作為本機單機測試與小型筆記庫的零依賴後端。
+
 use anyhow::{anyhow, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -7,7 +12,7 @@ use std::path::Path;
 
 use crate::model::cosine_similarity;
 
-/// Stored document with its embedding vector and metadata
+/// 寫入向量庫的單筆文件／片段（包含 ID、內文、嵌入向量與中繼資料）。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Document {
     pub id: String,
@@ -17,7 +22,7 @@ pub struct Document {
     pub metadata: HashMap<String, String>,
 }
 
-/// Search match result
+/// 單筆檢索命中結果（`score` 在純向量模式為餘弦相似度，在混合模式為 RRF 融合分數）。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SearchResult {
     pub id: String,
@@ -27,7 +32,7 @@ pub struct SearchResult {
     pub metadata: HashMap<String, String>,
 }
 
-/// In-memory vector store with JSON persistence and Top-K cosine similarity search
+/// 純記憶體向量庫，採線性掃描計算餘弦相似度並可整個序列化為 `vector_store.json`。
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct VectorStore {
     pub dimension: usize,
@@ -42,7 +47,7 @@ impl VectorStore {
         }
     }
 
-    /// Add a document to the vector store
+    /// 新增單筆文件（若尚未鎖定維度則由第一筆向量自動推斷，之後強制檢查維度一致）。
     pub fn add(&mut self, doc: Document) -> Result<()> {
         if self.dimension == 0 {
             self.dimension = doc.embedding.len();
@@ -75,7 +80,7 @@ impl VectorStore {
         self.documents.is_empty()
     }
 
-    /// Perform semantic search with a query embedding. Returns an error if dimensions mismatch.
+    /// 以暴力掃描計算查詢向量與庫內所有文件的餘弦相似度並回傳前 `top_k` 筆。
     pub fn search(&self, query_embedding: &[f32], top_k: usize) -> Result<Vec<SearchResult>> {
         if self.documents.is_empty() {
             return Ok(Vec::new());
@@ -138,7 +143,7 @@ impl crate::indexer::IndexStore for VectorStore {
     }
 
     fn replace_source(&mut self, source: &str, docs: Vec<Document>) -> Result<()> {
-        // Validate before mutating, so a bad batch leaves the store unchanged.
+        // 先驗證整批維度，再刪除舊片段，確保驗證失敗時不會破壞既有資料。
         let expected = if self.dimension == 0 {
             docs.first().map_or(0, |d| d.embedding.len())
         } else {

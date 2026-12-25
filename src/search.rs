@@ -1,15 +1,14 @@
-//! Hybrid search: vector similarity + keyword matching, fused with Reciprocal Rank Fusion.
+//! 混合檢索（Hybrid Search）：向量語意相似度 + 關鍵字比對，並以 RRF（Reciprocal Rank Fusion）合併排名。
 //!
-//! Keyword matching is designed for mixed Chinese/English notes, where there are no spaces
-//! between CJK words:
-//! - [`keyword_terms`] splits a query into lowercase Latin/digit words and, for CJK runs,
-//!   overlapping character bigrams ("咖啡豆" → "咖啡", "啡豆").
-//! - A document matches a term if the term is a substring of its lowercased
-//!   `title + " " + content`. Documents are ranked by how many distinct terms they contain,
-//!   then by total occurrences, and must contain at least [`min_matched_terms`] terms.
+//! ## 專為中英混排筆記設計的關鍵字規則
+//! 中文沒有空白分詞，因此本模組採用與 `pg_store.rs` 完全對齊的雙向規則：
+//! - [`keyword_terms`]：英文／數字保留完整小寫單字；連續 3 字以上の中日韓（CJK）字元
+//!   切成重疊雙字詞（例如 `"咖啡豆"` → `"咖啡"`, `"啡豆"`）。
+//! - 子字串比對：在轉小寫後的 `title + " " + content` 搜尋，至少須命中 [`min_matched_terms`]
+//!   （總詞數的三分之一，最少 1 詞）才算合格，再依「命中詞數 → 總出現次數 → 文件 ID」排序。
 //!
-//! Both stores implement [`SearchBackend`] with exactly these rules (the JSON store in
-//! Rust, pgvector in SQL), and [`hybrid_search`] fuses the two rankings.
+//! `VectorStore`（Rust 記憶體）與 `PgVectorStore`（PostgreSQL SQL）皆實作 [`SearchBackend`]
+//! 並保證產生完全一致的關鍵字排序（見 `tests/pg_store_tests.rs`）。
 
 use anyhow::Result;
 use serde::Serialize;
@@ -17,44 +16,42 @@ use std::collections::{HashMap, HashSet};
 
 use crate::vector_store::SearchResult;
 
-/// RRF constant from Cormack et al. (2009); larger values flatten rank differences.
+/// RRF 平滑常數（Cormack et al., 2009）：數值越大，前後名次的分數差距越平緩。
 pub const RRF_K: f32 = 60.0;
-/// Each ranking contributes this many candidates per requested result (at least
-/// [`MIN_CANDIDATES`]) before fusion.
+/// 混合模式融合前，向量與關鍵字各自至少拉取 `max(top_k * 4, 40)` 筆候選集，避免漏掉跨榜單高分文件。
 pub const CANDIDATES_PER_RESULT: usize = 4;
 pub const MIN_CANDIDATES: usize = 40;
 
+/// 檢索模式選項。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, clap::ValueEnum, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum SearchMode {
-    /// Vector + keyword, fused with RRF.
+    /// 向量 + 關鍵字混合檢索（預設）。
     #[default]
     Hybrid,
-    /// Embedding similarity only.
+    /// 純語意向量相似度搜尋。
     Vector,
-    /// Keyword matching only.
+    /// 純關鍵字子字串比對（不需載入 ONNX 模型）。
     Keyword,
 }
 
-/// Stores that can run both halves of a hybrid search.
+/// 支援同時執行向量檢索與關鍵字檢索的後端介面（由 `VectorStore`、`PgVectorStore`、`Store` 實作）。
 pub trait SearchBackend {
-    /// Top-`limit` documents by cosine similarity (`score` = cosine similarity).
+    /// 依餘弦相似度回傳前 `limit` 筆（`score` 為餘弦相似度）。
     fn vector_search(&mut self, query: &[f32], limit: usize) -> Result<Vec<SearchResult>>;
-    /// Top-`limit` documents by keyword match over `terms` (from [`keyword_terms`]),
-    /// best first. `score` = fraction of terms matched.
+    /// 依關鍵字命中規則回傳前 `limit` 筆（`score` 為命中詞數比例）。
     fn keyword_search(&mut self, terms: &[String], limit: usize) -> Result<Vec<SearchResult>>;
 }
 
-/// One fused result, with where it came from in each ranking (1-based ranks).
+/// 單筆融合檢索結果，附帶來源追蹤資訊（1-based 排名與原始分數）。
 #[derive(Debug, Clone, Serialize)]
 pub struct HybridHit {
-    /// `score` is the fused score: the RRF sum in hybrid mode, otherwise the single
-    /// ranking's own score.
+    /// 最終排序分數：Hybrid 模式為 RRF 加總，單模模式為該榜單自身分數。
     pub result: SearchResult,
     pub vector_rank: Option<usize>,
     pub vector_score: Option<f32>,
     pub keyword_rank: Option<usize>,
-    /// Fraction of query terms found in the document.
+    /// 命中的查詢詞比例（`matched_terms / total_terms`）。
     pub keyword_score: Option<f32>,
 }
 
@@ -85,12 +82,11 @@ fn char_class(c: char) -> CharClass {
     }
 }
 
-/// Split a query into distinct, lowercase match terms (in first-seen order).
+/// 將查詢字串拆解為去重後的小寫關鍵字清單（保留首次出現順序）。
 ///
-/// Latin/digit runs become whole words; CJK runs of 3+ characters become overlapping
-/// bigrams, shorter CJK runs are kept whole. Single-character terms are dropped unless
-/// they are the only thing in the query (so "貓" still searches, but "的" in
-/// "Rust 的 trait" does not).
+/// - 英文／數字連續段落保留完整單字。
+/// - 連續 3 字以上的中日韓（CJK）字元切成重疊 bi-gram；2 字詞保留原樣。
+/// - 單字元詞（例如 `"的"`）預設丟棄，除非整句找不到任何多字詞（例如只搜 `"貓"` 時仍可查）。
 pub fn keyword_terms(query: &str) -> Vec<String> {
     let lower = query.to_lowercase();
     let mut runs: Vec<(CharClass, Vec<char>)> = Vec::new();
@@ -124,19 +120,18 @@ pub fn keyword_terms(query: &str) -> Vec<String> {
     terms
 }
 
-/// Minimum number of distinct terms a document must contain to count as a keyword match:
-/// a third of the terms, at least one. Filters out documents that share only a stray
-/// bigram like "和牛" with a long query.
+/// 最少必須命中的相異關鍵字數：總詞數的三分之一（無條件進位，至少 1 詞）。
+/// 用於過濾只因單一常見 bi-gram（例如 `"和牛"`）而誤中的無關長文。
 pub fn min_matched_terms(num_terms: usize) -> usize {
     num_terms.div_ceil(3).max(1)
 }
 
-/// Text that keyword matching runs against: lowercased `title + " " + content`.
+/// 組合關鍵字搜尋用的目標字串（小寫 `title + " " + content`）。
 pub fn keyword_haystack(title: Option<&str>, content: &str) -> String {
     format!("{} {}", title.unwrap_or(""), content).to_lowercase()
 }
 
-/// `(distinct terms found, total non-overlapping occurrences)` of `terms` in `haystack`.
+/// 計算 `terms` 在 `haystack` 中的 `(相異命中詞數, 非重疊總出現次數)`。
 pub fn keyword_match(haystack: &str, terms: &[String]) -> (usize, usize) {
     let mut matched = 0;
     let mut occurrences = 0;
@@ -150,9 +145,7 @@ pub fn keyword_match(haystack: &str, terms: &[String]) -> (usize, usize) {
     (matched, occurrences)
 }
 
-/// Run a search in the given mode. `query_text` drives the keyword half; without it
-/// (image/audio queries) every mode falls back to vector search. `query_vec` may be
-/// `None` only in keyword mode.
+/// 依指定模式執行檢索；若查詢沒有可用關鍵字（例如圖片／音訊查詢），會自動退回純向量檢索。
 pub fn hybrid_search<B: SearchBackend + ?Sized>(
     backend: &mut B,
     query_text: Option<&str>,
@@ -203,8 +196,9 @@ pub fn hybrid_search<B: SearchBackend + ?Sized>(
     }
 }
 
-/// Reciprocal Rank Fusion: `score(d) = Σ 1 / (RRF_K + rank)` over the rankings that
-/// contain `d`. Ties keep the vector ranking's order.
+/// 執行 Reciprocal Rank Fusion：`score(d) = Σ 1 / (RRF_K + rank)`（僅加總有出現該文件的榜單）。
+///
+/// 同分時維持向量榜單優先順序（stable sort）。
 pub fn rrf_fuse(
     vector: Vec<SearchResult>,
     keyword: Vec<SearchResult>,
@@ -252,7 +246,7 @@ pub fn rrf_fuse(
     hits
 }
 
-/// Keyword search over in-memory documents, shared by the JSON store.
+/// 對記憶體內的文件集合執行關鍵字搜尋（規則必須與 `PgVectorStore::keyword_search` 完全一致）。
 pub fn keyword_search_docs<'a, I>(docs: I, terms: &[String], limit: usize) -> Vec<SearchResult>
 where
     I: IntoIterator<Item = &'a crate::vector_store::Document>,

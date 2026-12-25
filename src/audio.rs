@@ -1,3 +1,16 @@
+//! 純 Rust 聲學前處理與 Gemma 4 音訊編碼器（`audio_encoder_q4.onnx`）。
+//!
+//! ## 資料流總覽
+//! ```text
+//! 音訊檔 (wav/mp3/m4a/flac/ogg) ─▶ 16 kHz 單聲道 PCM ─▶ (長錄音切為 10s / 1s 重疊片段)
+//!   ─▶ 左側補 160 點零 ─▶ 320 點 Hann 窗 ─▶ 512 點 STFT 振幅譜 (257 bins)
+//!   ─▶ 128 通道 HTK 梅爾濾波器組 ─▶ ln(E + 1e-3) ─▶ AudioEncoder ONNX ─▶ [num_soft_tokens, 512]
+//! ```
+//!
+//! ## 數值對齊原則
+//! 本模組的 STFT、Hann 窗與 HTK Mel filterbank 與 Hugging Face `transformers.audio_utils`
+//! 保持 `< 1e-7` 的數值一致度（見 `tests/multimodal_tests.rs`），請勿隨意更動 DSP 常數。
+
 use anyhow::{anyhow, Result};
 use hound::WavReader;
 use ndarray::{Array2, Array3};
@@ -11,28 +24,36 @@ use std::f32::consts::PI;
 use std::path::Path;
 use std::sync::Arc;
 
+/// 目標取樣率：16 kHz。
 pub const SAMPLING_RATE: u32 = 16000;
+/// 單一音框長度：320 點（20 ms @ 16 kHz）。
 pub const FRAME_LENGTH: usize = 320;
+/// 音框滑動步長：160 點（10 ms @ 16 kHz）。
 pub const HOP_LENGTH: usize = 160;
+/// FFT 點數：512 點（補零後計算頻譜）。
 pub const FFT_LENGTH: usize = 512;
+/// 梅爾頻譜濾波器數量：128 通道。
 pub const NUM_MEL_BINS: usize = 128;
+/// 實數訊號單邊頻率 bin 數量：`512 / 2 + 1 = 257`。
 pub const NUM_FREQ_BINS: usize = FFT_LENGTH / 2 + 1; // 257
+/// 對數梅爾能量的數值下限（防止 `ln(0)`）。
 pub const MEL_FLOOR: f32 = 1e-3;
+/// 單次呼叫音訊編碼器輸出的最大 soft token 上限（280）。
 pub const MAX_AUDIO_SEQ_LENGTH: usize = 280;
-/// Longest clip (in 16 kHz samples, ~11.2 s) whose encoder output still fits in
-/// `MAX_AUDIO_SEQ_LENGTH` soft tokens. Longer clips must be split with [`segment_ranges`].
+/// 單次可送進編碼器的最長音訊樣本數（約 11.2 秒 @ 16 kHz，超過會觸及 280 tokens 上限）；
+/// 更長的錄音必須先透過 [`segment_ranges`] 分段。
 pub const MAX_AUDIO_SAMPLES: usize = 179_360;
-/// Default segment window and overlap used when splitting long recordings.
+/// 長錄音分段索引的預設視窗長度（10 秒）與前後重疊長度（1 秒）。
 pub const SEGMENT_SAMPLES: usize = 10 * SAMPLING_RATE as usize;
 pub const SEGMENT_OVERLAP_SAMPLES: usize = SAMPLING_RATE as usize;
 const _: () = assert!(SEGMENT_SAMPLES <= MAX_AUDIO_SAMPLES && SEGMENT_OVERLAP_SAMPLES < SEGMENT_SAMPLES);
-/// Shortest audio the mel front-end accepts (one 321-sample frame after 160 samples of left padding).
+/// 梅爾前端可接受的最短音訊樣本數（加上左側 160 點補零後至少須湊滿 `321` 點）。
 pub const MIN_AUDIO_SAMPLES: usize = FRAME_LENGTH + 1 - FRAME_LENGTH / 2;
 
-/// File extensions that [`load_audio_as_16k_mono`] can decode.
+/// [`load_audio_as_16k_mono`] 支援解碼的音訊副檔名清單。
 pub const AUDIO_EXTENSIONS: &[&str] = &["wav", "mp3", "m4a", "aac", "mp4", "flac", "ogg", "oga"];
 
-/// True if the path has one of the [`AUDIO_EXTENSIONS`] (case-insensitive).
+/// 檢查路徑副檔名是否屬於支援的音訊格式（不分大小寫）。
 pub fn is_audio_path<P: AsRef<Path>>(path: P) -> bool {
     path.as_ref()
         .extension()
@@ -40,8 +61,7 @@ pub fn is_audio_path<P: AsRef<Path>>(path: P) -> bool {
         .is_some_and(|e| AUDIO_EXTENSIONS.contains(&e.to_ascii_lowercase().as_str()))
 }
 
-/// Number of soft tokens the audio encoder produces for `num_samples` of 16 kHz audio
-/// (before the `MAX_AUDIO_SEQ_LENGTH` cap).
+/// 推算 `num_samples` 個 16 kHz 音訊樣本經過 STFT 與兩次 stride-2 卷積降採樣後會產生的 soft token 數量（未截斷前）。
 pub fn soft_tokens_for_samples(num_samples: usize) -> usize {
     let padded = num_samples + FRAME_LENGTH / 2;
     if padded < FRAME_LENGTH + 1 {
@@ -54,9 +74,10 @@ pub fn soft_tokens_for_samples(num_samples: usize) -> usize {
     t
 }
 
-/// Split `len` samples into overlapping `[start, end)` windows of at most `window` samples,
-/// advancing by `window - overlap`. A trailing window shorter than `overlap` (already covered
-/// by the previous window) is dropped. Audio that fits in one window yields a single range.
+/// 將總長度 `len` 的樣本切為重疊的 `[start, end)` 視窗（每次前進 `window - overlap`）。
+///
+/// 若尾端殘餘長度不超過 `overlap`（代表已被前一段完整覆蓋），則不額外產出冗餘片段；
+/// 短於單一 `window` 的音訊則直接回傳 `[(0, len)]`。
 pub fn segment_ranges(len: usize, window: usize, overlap: usize) -> Vec<(usize, usize)> {
     assert!(window > overlap, "segment window must be larger than the overlap");
     if len <= window {
@@ -79,16 +100,17 @@ pub fn segment_ranges(len: usize, window: usize, overlap: usize) -> Vec<(usize, 
     ranges
 }
 
-/// Audio encoder session wrapper
+/// 封裝音訊 ONNX Session 與預先算好的 DSP 查表（Hann 窗、HTK Mel 濾波器組、FFT 計畫）。
 pub struct AudioEncoder {
     session: Session,
-    mel_filters: Vec<f32>, // flattened (257, 128)
+    /// 展平的 `(257, 128)` 梅爾濾波器矩陣。
+    mel_filters: Vec<f32>,
     hann_window: Vec<f32>,
     fft_plan: Arc<dyn rustfft::Fft<f32>>,
 }
 
 impl AudioEncoder {
-    /// Load audio encoder from ONNX file
+    /// 從 ONNX 檔案載入音訊編碼器並預先建好 Hann 窗、HTK 濾波器與 512 點 FFT plan。
     pub fn new<P: AsRef<Path>>(
         model_path: P,
         env: &ort::environment::Environment,
@@ -133,13 +155,13 @@ impl AudioEncoder {
         })
     }
 
-    /// Load and encode an audio file (≤ ~11 s) into multimodal audio features of shape [num_soft_tokens, 512]
+    /// 讀取單段短音訊（≤ ~11.2 秒）並編碼成 `[num_soft_tokens, 512]` 特徵張量。
     pub fn encode_audio<P: AsRef<Path>>(&mut self, audio_path: P) -> Result<(Array2<f32>, usize)> {
         let samples = load_audio_as_16k_mono(audio_path)?;
         self.encode_samples(&samples)
     }
 
-    /// Encode raw 16kHz mono audio samples
+    /// 將 16 kHz 單聲道 PCM 樣本轉為 Log-Mel 頻譜圖後送進音訊 ONNX Session。
     pub fn encode_samples(&mut self, samples: &[f32]) -> Result<(Array2<f32>, usize)> {
         if samples.len() < MIN_AUDIO_SAMPLES {
             return Err(anyhow!(
@@ -200,7 +222,7 @@ impl AudioEncoder {
         Ok((feat_array, num_soft_tokens))
     }
 
-    /// Compute Log Mel Spectrogram using exact Gemma 4 audio parameters
+    /// 計算與 Gemma 4 完全對齊的對數梅爾頻譜圖（Log-Mel Spectrogram），回傳展平的 `(num_frames, 128)`。
     pub fn extract_log_mel_spectrogram(&self, waveform: &[f32]) -> Result<Vec<f32>> {
         let pad_left = FRAME_LENGTH / 2; // 160 samples
         let mut padded = vec![0.0f32; pad_left + waveform.len()];
@@ -256,7 +278,7 @@ impl AudioEncoder {
     }
 }
 
-/// Create HTK Mel Filterbank matching transformers.audio_utils.mel_filter_bank
+/// 建立與 Hugging Face `transformers.audio_utils.mel_filter_bank`（HTK 刻度、無 slaney 歸一化）一致的三角濾波器組。
 pub fn create_htk_mel_filterbank(
     num_frequency_bins: usize,
     num_mel_filters: usize,
@@ -307,10 +329,9 @@ pub fn create_htk_mel_filterbank(
     bank
 }
 
-/// Load any supported audio file (see [`AUDIO_EXTENSIONS`]) as 16 kHz mono float32.
+/// 載入任何支援格式的音訊檔（見 [`AUDIO_EXTENSIONS`]）並轉成 16 kHz 單聲道 `f32` PCM。
 ///
-/// WAV goes through `hound` (the reference path for numeric parity); other formats are
-/// decoded with symphonia.
+/// WAV 直接走 `hound`（數值精準基準路徑）；MP3 / M4A / AAC / FLAC / OGG 則交由純 Rust 的 `symphonia` 解碼。
 pub fn load_audio_as_16k_mono<P: AsRef<Path>>(path: P) -> Result<Vec<f32>> {
     let path = path.as_ref();
     let ext = path
@@ -421,7 +442,7 @@ fn decode_with_symphonia(path: &Path) -> Result<Vec<f32>> {
     Ok(to_16k_mono(interleaved, channels, rate))
 }
 
-/// Down-mix interleaved samples to mono and resample to 16 kHz (linear interpolation).
+/// 將多聲道交錯（interleaved）PCM 混音為單聲道，再以線性插值重採樣至 16 kHz。
 pub fn to_16k_mono(interleaved: Vec<f32>, channels: usize, sample_rate: u32) -> Vec<f32> {
     let mono_samples = if channels > 1 {
         interleaved

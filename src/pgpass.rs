@@ -1,14 +1,16 @@
-//! Password lookup for PostgreSQL connection URLs, following libpq's rules, so a URL
-//! like `postgres://localhost/egm` works without a password in it.
+//! PostgreSQL 連線密碼解析器（完全遵循 PostgreSQL `libpq` 規範）。
 //!
-//! Order (first hit wins), used only when the URL has no password:
-//! 1. `PGPASSWORD` environment variable
-//! 2. the password file: `PGPASSFILE`, else `~/.pgpass`
+//! 讓連線字串只需寫 `postgres://localhost/egm`，不必把明文密碼寫進 CLI 參數或設定檔。
 //!
-//! Password file lines are `hostname:port:database:username:password`. Any of the first
-//! four fields may be `*`; `\:` and `\\` escape a colon or backslash; lines starting
-//! with `#` are comments. As in libpq, on Unix the file is ignored when group or others
-//! can read it (it must be `chmod 600`), and a Unix-socket connection matches `localhost`.
+//! ## 解析優先序（只在 URL 本身不含密碼時啟用）
+//! 1. `PGPASSWORD` 環境變數
+//! 2. 密碼檔：`PGPASSFILE` 指定路徑，否則 `~/.pgpass`
+//!
+//! ## `~/.pgpass` 格式與安全規則
+//! - 每行格式為 `hostname:port:database:username:password`（前四欄支援 `*` 萬用字元）。
+//! - `\:` 與 `\\` 分別跳脫冒號與反斜線；`#` 開頭為註解行。
+//! - Unix 權限必須是 `chmod 600`（若群組或其他人可讀則直接忽略並印警告）。
+//! - Unix socket 連線（或未指定主機）會比對 `localhost`。
 
 use anyhow::{Context, Result};
 use postgres::config::Host;
@@ -17,7 +19,7 @@ use std::path::{Path, PathBuf};
 
 const DEFAULT_PORT: u16 = 5432;
 
-/// Who we are connecting as, in the form the password file is matched against.
+/// 用於比對 `.pgpass` 前四欄的連線目標四元組。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConnTarget {
     pub host: String,
@@ -26,8 +28,7 @@ pub struct ConnTarget {
     pub user: String,
 }
 
-/// Parse a connection URL and fill in its password from `PGPASSWORD` or the password file
-/// if it has none.
+/// 解析連線 URL，若不含密碼則依 `PGPASSWORD` → `PGPASSFILE` → `~/.pgpass` 補上密碼。
 pub fn config_with_password(url: &str) -> Result<Config> {
     let mut config: Config = url.parse().context("Invalid PostgreSQL connection URL")?;
     if config.get_password().is_some() {
@@ -46,11 +47,11 @@ pub fn config_with_password(url: &str) -> Result<Config> {
     Ok(config)
 }
 
-/// The values libpq would match against the password file for this config.
+/// 抽出 `libpq` 用於比對密碼檔的主機、埠號、資料庫與使用者名稱。
 pub fn conn_target(config: &Config) -> ConnTarget {
     let host = match config.get_hosts().first() {
         Some(Host::Tcp(h)) => h.clone(),
-        // libpq matches socket connections (and no host at all) as "localhost".
+        // libpq 規定 Unix socket 連線（或未指定 host）一律視為 "localhost"。
         Some(Host::Unix(_)) | None => "localhost".to_string(),
     };
     let port = config.get_ports().first().copied().unwrap_or(DEFAULT_PORT);
@@ -60,7 +61,7 @@ pub fn conn_target(config: &Config) -> ConnTarget {
         .or_else(|| std::env::var("USER").ok())
         .or_else(|| std::env::var("USERNAME").ok())
         .unwrap_or_default();
-    // The server defaults the database to the user name.
+    // PostgreSQL 預設資料庫名稱與使用者名稱相同。
     let database = config.get_dbname().map(str::to_string).unwrap_or_else(|| user.clone());
     ConnTarget { host, port, database, user }
 }
@@ -72,8 +73,7 @@ fn password_file_path() -> Option<PathBuf> {
     std::env::var_os("HOME").map(|home| Path::new(&home).join(".pgpass"))
 }
 
-/// Look `target` up in the password file at `path`. A missing file, or one with loose
-/// permissions (warned on stderr), yields `None`.
+/// 讀取密碼檔並尋找符合 `target` 的密碼（檔案不存在或權限過於寬鬆時回傳 `None`）。
 pub fn read_password_file(path: &Path, target: &ConnTarget) -> Result<Option<String>> {
     let meta = match std::fs::metadata(path) {
         Ok(m) => m,
@@ -100,7 +100,7 @@ pub fn read_password_file(path: &Path, target: &ConnTarget) -> Result<Option<Str
     Ok(lookup(&content, target))
 }
 
-/// Find the password for `target` in password-file `content` (first matching line wins).
+/// 在密碼檔文字內容中由上往下尋找第一筆符合 `target` 的密碼（first-match wins）。
 pub fn lookup(content: &str, target: &ConnTarget) -> Option<String> {
     let port = target.port.to_string();
     content
@@ -121,8 +121,7 @@ fn matches(pattern: &str, value: &str) -> bool {
     pattern == "*" || pattern == value
 }
 
-/// Split one line into its five fields, unescaping `\:` and `\\`. Lines with fewer than
-/// five fields are skipped; colons inside the password field are kept, as in libpq.
+/// 拆解單行密碼紀錄為 5 個欄位並反跳脫 `\:` 與 `\\`（密碼欄內的未跳脫冒號會原樣保留）。
 fn split_line(line: &str) -> Option<Vec<String>> {
     let mut fields = Vec::with_capacity(5);
     let mut current = String::new();

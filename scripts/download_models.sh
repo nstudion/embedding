@@ -8,7 +8,7 @@ BASE_URL="https://huggingface.co/${REPO}/resolve/main"
 # Target directory
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
-TARGET_DIR="${PROJECT_ROOT}/models"
+TARGET_DIR="${MODELS_DIR:-${PROJECT_ROOT}/models}"   # override with MODELS_DIR=/path
 
 mkdir -p "${TARGET_DIR}"
 
@@ -26,7 +26,7 @@ download_file() {
         echo "[SKIP] ${local_name} already exists."
     else
         echo "[DOWNLOAD] Fetching ${local_name}..."
-        curl -L --progress-bar "${BASE_URL}/${remote_path}" -o "${dest}"
+        curl -fL --progress-bar "${BASE_URL}/${remote_path}" -o "${dest}.part" && mv "${dest}.part" "${dest}"
     fi
 }
 

@@ -1,6 +1,10 @@
-//! [`Store`]: one handle over the JSON-file and pgvector backends, implementing both
-//! [`IndexStore`] (incremental indexing) and [`SearchBackend`] (hybrid search).
-//! Used by the CLI and the MCP server.
+//! [`Store`] 統一門面：封裝本機 JSON 檔案與 PostgreSQL `pgvector` 兩種後端。
+//!
+//! 同時實作 [`IndexStore`]（增量索引）與 [`SearchBackend`]（混合檢索），
+//! 讓上層 CLI、MCP server 與 REST API（Full 模式）不必關心底層儲存型態。
+//!
+//! - **原子寫入**：JSON 模式在 [`Store::finish`] 時先寫暫存檔再 `rename`，避免讀取端讀到寫一半的檔案。
+//! - **跨進程同步**：JSON 模式在 [`Store::refresh`] 會比對檔案 `mtime`，若外部 CLI 剛更新過索引即自動重載。
 
 use anyhow::{anyhow, Context, Result};
 use std::collections::HashMap;
@@ -13,12 +17,12 @@ use crate::vector_store::{Document, SearchResult, VectorStore};
 #[cfg(feature = "pgvector")]
 use crate::PgVectorStore;
 
-/// A JSON vector-store file or a pgvector table.
+/// 統一封裝 JSON 向量檔或 `pgvector` 資料表的後端枚舉。
 pub enum Store {
     Json {
         store: VectorStore,
         path: PathBuf,
-        /// Modification time of `path` when last loaded or saved; used by [`Store::refresh`].
+        /// 上次載入或寫入時檔案的最後修改時間（mtime），供 [`Store::refresh`] 判斷是否需重載。
         loaded_mtime: Option<SystemTime>,
     },
     #[cfg(feature = "pgvector")]
@@ -108,14 +112,13 @@ impl Store {
         Ok(self.len()? == 0)
     }
 
-    /// Number of sources whose documents lack a content hash (written before incremental indexing).
+    /// 統計尚未寫入 `content_hash`（由舊版建立）的來源檔案數量，提醒使用者下次同步會重新編碼。
     pub fn legacy_count(&mut self) -> Result<usize> {
         let fps = self.source_fingerprints()?;
         Ok(fps.values().filter(|h| h.is_none()).count())
     }
 
-    /// Persist pending writes. JSON is written to a temp file and renamed into place, so a
-    /// concurrent reader never sees a half-written file. pgvector commits per write already.
+    /// 將待寫入的變更持久化：JSON 採「寫暫存檔再 rename」原子替換，避免讀寫併發損壞；pgvector 寫入時已直接 commit。
     pub fn finish(&mut self) -> Result<()> {
         match self {
             Store::Json { store, path, loaded_mtime } => {
@@ -135,8 +138,7 @@ impl Store {
         }
     }
 
-    /// Reload a JSON store if its file changed on disk since it was loaded or saved
-    /// (e.g. the CLI re-indexed). Returns whether it reloaded. No-op for pgvector.
+    /// 若磁碟上的 JSON 檔 mtime 已變動（例如外部 CLI 剛重新索引），則自動重新載入；pgvector 為 no-op。
     pub fn refresh(&mut self) -> Result<bool> {
         match self {
             Store::Json { store, path, loaded_mtime } => {

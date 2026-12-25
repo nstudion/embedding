@@ -1,5 +1,6 @@
 # EmbeddingGemma 2 Rust 多模態語意檢索應用程式
 
+## System Overview
 基於 Rust 與 ONNX Runtime (`ort`) 打造的高效能 **EmbeddingGemma 2** 多模態（文字、圖片、音訊）向量嵌入與語意檢索（RAG）工具庫與命令列工具。
 
 ---
@@ -50,20 +51,35 @@ embedding-gemma-2/
 │   ├── audio_encoder_q4.onnx_data  # 音訊編碼器 Q4 權重 (約 180MB)
 │   └── tokenizer.json           # Gemma 2 Fast Tokenizer (約 31MB)
 ├── src/
-│   ├── lib.rs                   # 函式庫入口，導出模組
+│   ├── lib.rs                   # 函式庫入口，導出模組與對外 re-export
+│   ├── task.rs                  # 任務類型與官方前綴定義 (kebab-case)
 │   ├── model.rs                 # EmbeddingGemma 多模態推論引擎與 MRL 截斷
 │   ├── vision.rs                # 純 Rust 圖片前處理與 VisionEncoder
 │   ├── audio.rs                 # 純 Rust 聲學 STFT/Mel 濾波器與 AudioEncoder
-│   ├── task.rs                  # 任務類型與官方前綴定義 (kebab-case)
-│   ├── vector_store.rs          # 多模態向量儲存庫與 Top-K 檢索實作
-│   └── main.rs                  # CLI 介面（embed, search, index...）
+│   ├── vector_store.rs          # 純記憶體 + JSON 向量儲存庫與 Top-K 檢索實作
+│   ├── pgpass.rs                # 相容 libpq 規範的資料庫密碼解析
+│   ├── pg_store.rs              # PostgreSQL + pgvector HNSW + pg_trgm 後端儲存
+│   ├── store.rs                 # JSON / pgvector 統一 Store 門面與 mtime 熱重載
+│   ├── indexer.rs               # 目錄掃描、文字切塊與 BLAKE3 增量索引同步
+│   ├── search.rs                # 向量 + 關鍵字（CJK bi-gram）RRF 混合檢索
+│   ├── mcp.rs                   # stdio JSON-RPC MCP 伺服器與 Embedder 抽象層
+│   ├── http.rs                  # 本機 REST API（tiny_http，含 --embed-only 無狀態模式）
+│   └── main.rs                  # CLI 介面（embed, similarity, index, search, serve, api...）
 ├── docs/                        # 示範知識庫文件（包含 Markdown、圖片與音訊測試檔）
 │   ├── test_image.ppm           # 示範測試圖片
 │   ├── test_tone.wav            # 示範測試音訊 (正弦波音調)
 │   └── test_tone.m4a            # 同一段音調的 AAC 版本（測試 symphonia 解碼）
 ├── tests/
-│   └── multimodal_tests.rs      # 單元測試集 (MRL, 前綴, 尺寸縮放, 梅爾頻譜)
+│   ├── multimodal_tests.rs      # 純邏輯單元測試 (MRL, 前綴, 尺寸縮放, 梅爾頻譜, 向量庫)
+│   ├── indexer_tests.rs         # 目錄掃描與 BLAKE3 增量索引同步測試
+│   ├── search_tests.rs          # CJK bi-gram 關鍵字與 RRF 混合檢索測試
+│   ├── pgpass_tests.rs          # libpq ~/.pgpass 解析與權限檢查測試
+│   ├── pg_store_tests.rs        # PostgreSQL + pgvector 整合測試（需 PGVECTOR_TEST_URL）
+│   ├── mcp_tests.rs             # MCP JSON-RPC 協定與 --allow-dir 沙盒測試
+│   └── http_tests.rs            # REST API 認證、Host 檢查與路由測試
 ├── Cargo.toml
+├── Dockerfile
+├── compose.yaml
 └── README.md
 ```
 
@@ -296,29 +312,81 @@ export EGM_API_TOKEN=$(openssl rand -hex 32)   # 不設定的話，每次啟動�
 
 | 方法 | 路徑 | Body | 說明 |
 |---|---|---|---|
-| GET | `/health` | – | 健康檢查（不需 token） |
+| GET | `/health` | – | 健康檢查（不需 token，回傳 `mode`：`full` / `embed-only`） |
 | GET | `/v1/stats` | – | 索引統計 |
+| POST | `/v1/embed` | `{"text": "...", "task": "search-query", "title": "...", "dimension": 768}` | 生成純文字向量（無狀態；`title` 僅用於 `task: "document"`） |
 | POST | `/v1/search` | `{"query": "...", "top_k": 5, "mode": "hybrid"}` | 混合搜尋（`mode`：hybrid / vector / keyword） |
 | POST | `/v1/search/file` | `{"path": "/Users/你/Notes/photo.jpg", "top_k": 5}` | 用圖片或錄音搜尋（需 `--allow-dir`） |
 | POST | `/v1/index` | `{"path": "/Users/你/Notes"}`（可省略） | 增量索引（需 `--allow-dir`） |
+
+**無狀態純文字向量模式（`--embed-only`）**：只開啟 `GET /health` 與 `POST /v1/embed`，不打開任何 JSON 檔或 pgvector 資料庫，且跳過視覺／音訊編碼器並在啟動時預載文字模型（適合當作其他服務的本機 Embedding 微服務）：
+
+```bash
+./target/release/embedding-gemma-2 -m models api --embed-only
+# 若是一般模式想省掉視覺／音訊模型記憶體，也可單獨加上 --text-only
+```
 
 ```bash
 H="Authorization: Bearer $EGM_API_TOKEN"
 curl -s -H "$H" http://127.0.0.1:8787/v1/stats
 curl -s -H "$H" -H "Content-Type: application/json" \
+     -d '{"text":"Pod OOMKilled exit code 137","task":"document","title":"PodOOMKilled"}' \
+     http://127.0.0.1:8787/v1/embed
+curl -s -H "$H" -H "Content-Type: application/json" \
      -d '{"query":"北海道旅行","top_k":3}' http://127.0.0.1:8787/v1/search
 curl -s -H "$H" -X POST http://127.0.0.1:8787/v1/index
 ```
 
-回應是 JSON：搜尋結果在 `results` 陣列，每筆含 `rank`、`title`、`file_path`、`modality`、`content`、`score`、`vector_rank` / `vector_score`、`keyword_rank` / `keyword_score`，音訊另有 `start_secs` / `end_secs`。錯誤格式為 `{"error": {"code": "...", "message": "..."}}`，狀態碼 400（參數錯誤）、401（token）、403（Host）、404、405、413（body 超過 1 MB）、415（不是 JSON）、500（執行失敗）。
+回應是 JSON：搜尋結果在 `results` 陣列，每筆含 `id`、`rank`、`title`、`file_path`、`modality`、`content`、`score`、`vector_rank` / `vector_score`、`keyword_rank` / `keyword_score`，音訊另有 `start_secs` / `end_secs`。錯誤格式為 `{"error": {"code": "...", "message": "..."}}`，狀態碼 400（參數錯誤）、401（token）、403（Host）、404、405、413（body 超過 1 MB）、415（不是 JSON）、500（執行失敗）。
 
 安全設計：
 
-- **只能聽 loopback**：`--listen` 預設 `127.0.0.1:8787`，給 `0.0.0.0` 或區網 IP 會拒絕啟動。
+- **只能聽 loopback**：`--listen` 預設 `127.0.0.1:8787`，給 `0.0.0.0` 或區網 IP 會拒絕啟動；只有明確加上 `--allow-non-loopback`（給容器用）才允許。
 - **一定要 token**：即使只聽本機，瀏覽器裡任何網頁都能對 `localhost` 發請求，所以 `/v1/*` 都要 `Authorization: Bearer <token>`（比對採固定時間）。
-- **檢查 Host header**：必須是 `localhost`、`127.0.0.1` 或 `[::1]`，擋掉 DNS rebinding 攻擊。
+- **檢查 Host header**：必須是 `localhost`、`127.0.0.1`、`[::1]`，或 `--allowed-host` 明確加入的名稱，擋掉 DNS rebinding 攻擊。
 - 不送 CORS header，瀏覽器跨網域讀不到回應。
 - 請求依序處理（模型一次處理一個請求）。
+
+### 4.4 Docker
+
+專案附有 `Dockerfile` 與 `compose.yaml`（內含 pgvector 資料庫 + REST API）。
+
+```bash
+cp .env.example .env            # 填入 POSTGRES_PASSWORD、EGM_API_TOKEN、NOTES_DIR
+./scripts/download_models.sh    # 模型放在主機上，以唯讀方式掛進容器
+docker compose up -d --build
+
+# 第一次建索引（之後也可以用 API 的 POST /v1/index）
+docker compose run --rm egm index --dir /notes --table notes
+
+curl -s -H "Authorization: Bearer $EGM_API_TOKEN" http://127.0.0.1:8787/v1/stats
+```
+
+| 項目 | 說明 |
+|---|---|
+| 映像檔 | `runtime`（預設，不含模型，掛載到 `/models`）與 `full`（內含模型，模型層約 500 MB）：`docker build --target full -t embedding-gemma-2:full .` |
+| 基底 | Debian trixie（glibc），以非 root 使用者 `egm` 執行；ONNX Runtime 在 build 時自動下載，支援 amd64 與 arm64。runtime 映像檔約 210 MB |
+| 掛載 | `/models`（模型，唯讀）、`/notes`（筆記，唯讀）、`/data`（工作目錄，使用 JSON 索引時存放） |
+| 網路 | 容器內綁 `0.0.0.0:8787`（`EGM_ALLOW_NON_LOOPBACK=true`），僅發布到主機 loopback `127.0.0.1:${EGM_PORT:-8787}:8787`（可由 `.env` 的 `EGM_PORT` 調整，預設 `8787`），所以仍然只有本機連得到；token 照樣必要 |
+| 其他服務呼叫 | 同一個 compose 裡的服務可以用 `http://egm:8787`（`EGM_ALLOWED_HOSTS=egm`） |
+| 資料庫 | `pgvector/pgvector:pg18`，資料存在 `pgdata` volume；密碼透過 `PGPASSWORD` 傳入，不寫在連線字串裡 |
+
+**macOS + Colima 注意事項**
+
+- 編譯需要較多記憶體，Colima 預設的 2 GB 會在 build 途中當掉，建議 `colima start --cpu 4 --memory 8`。
+- Colima 預設只分享家目錄給虛擬機，`NOTES_DIR`、`MODELS_DIR` 要放在家目錄底下，否則容器裡會看到空資料夾。
+- 用 Homebrew 安裝的 compose，`docker compose` 會出現 `unknown command`：在 `~/.docker/config.json` 加上 `"cliPluginsExtraDirs": ["/opt/homebrew/lib/docker/cli-plugins"]`，或直接改用 `docker-compose`。
+
+**在容器裡跑 MCP**（Claude Desktop / Claude Code 設定的 command 改用 docker）：
+
+```bash
+claude mcp add notes -- docker compose -f /絕對路徑/embedding-gemma-2/compose.yaml \
+  run --rm -T egm serve --table notes --allow-dir /notes
+```
+
+注意：容器內索引的檔案路徑是容器路徑（`/notes/...`）。同一個資料表不要同時用主機 CLI（主機路徑）和容器建索引，否則同一份筆記會被當成兩個不同的來源。
+
+可透過環境變數設定的參數：`EGM_MODEL_DIR`、`EGM_API_TOKEN`、`EGM_LISTEN`、`EGM_ALLOW_NON_LOOPBACK`、`EGM_ALLOWED_HOSTS`、`EGM_EMBED_ONLY`、`EGM_TEXT_ONLY`、`PGVECTOR_URL`、`PGPASSWORD`。
 
 ### 5. 互動式 REPL (`interactive`)
 
@@ -346,10 +414,12 @@ cargo run -- interactive
 cargo run --release -- benchmark --iterations 20
 ```
 
-實測結果（Apple Silicon M 系列 CPU）：
-* **Text Latency**：**19.06 ms**
-* **Throughput**：**52.45 queries/sec**
-* **Audio Latency**：**~78 ms**
+跨平台 CPU 實測結果：
+
+| 硬體平台 | Text 單筆延遲 | Text 吞吐量 | Audio 延遲 | Peak RSS（text-only） |
+|---|---:|---:|---:|---:|
+| **Apple Silicon M 系列**（Release） | **19.06 ms** | **52.45 QPS** | **~78 ms** | — |
+| **Intel NUC 11 `i7-1165G7`**（4C/8T，AVX-512 VNNI） | **45.3 ms** | **~22 QPS** | — | **~428 MB** |
 
 ---
 
@@ -402,3 +472,24 @@ cargo test
 
 * 模型權重採用 Apache-2.0 授權。
 * 本 Rust 實作專案採用 MIT 授權。
+
+---
+
+## Subdirectories & System Boundaries
+- [src](./src/README.md) — Core Rust library and CLI binary (`lib.rs`, `task.rs`, `model.rs`, `vision.rs`, `audio.rs`, `vector_store.rs`, `pgpass.rs`, `pg_store.rs`, `store.rs`, `indexer.rs`, `search.rs`, `mcp.rs`, `http.rs`, `main.rs`).
+- [scripts](./scripts/README.md) — Idempotent model provisioning script (`download_models.sh`) fetching Q4 ONNX models and tokenizer/config artifacts from Hugging Face.
+
+## Global Invariants
+- **5-Input ONNX Tensor Contract & Global Environment**: All main-model `session.run` calls share one process-global `ort::Environment` (`OnceLock`, `AutoDevicePolicy::PreferCPU`) and supply all 5 named inputs (`input_ids`, `attention_mask`, `image_features`, `video_features`, `audio_features`) with `(0, 512)` zero tensors for unused modalities (`[src/model.rs:EmbeddingGemma::run_media]`, `[src/model.rs:EmbeddingGemma::encode_raw_batch]`).
+- **MRL & Cross-Backend Vector Dimension Consistency**: `truncate_and_normalize` returns an `Err` when `target_dim == 0 || target_dim > vector.len()` (`1..=768` for `BASE_EMBEDDING_DIM`) with `1e-12` L2 norm floor; `VectorStore` and `PgVectorStore` enforce uniform vector dimensions across stored documents and queries (`[src/vector_store.rs:VectorStore::add]`, `[src/pg_store.rs:PgVectorStore::setup]`).
+- **Hybrid Search Parity**: `VectorStore` and `PgVectorStore` share identical CJK bi-gram tokenization, `num_terms.div_ceil(3).max(1)` minimum-term thresholds, `RRF_K = 60.0` fusion, and deterministic ranking tie-breakers (`[src/search.rs]`, `[src/pg_store.rs]`).
+- **Incremental Content Fingerprinting**: `indexer::fingerprint` hashes `BLAKE3(INDEXER_VERSION || 0x00 || file_bytes)` and `sync_sources` only mutates changed/removed sources under the canonicalized root (`[src/indexer.rs:sync_sources]`).
+- **Server Security & Stdio Isolation**: `serve` keeps `stdout` strictly for newline-delimited JSON-RPC (`eprintln!` for diagnostics) and restricts file/folder MCP tools to canonicalized `--allow-dir` roots (`[src/mcp.rs]`); `api` enforces loopback-only binding unless `--allow-non-loopback` is set, constant-time BLAKE3 Bearer token checks on `/v1/*`, `Host` header allowlisting, `1 MiB` body limits, and zero CORS headers (`[src/http.rs]`).
+
+## Global Side Effects
+- **Model Provisioning & Inference**: `scripts/download_models.sh` fetches 11 artifacts from `huggingface.co` into `models/`; runtime commands load ONNX sessions and `tokenizer.json` from `models/` and execute CPU inference.
+- **Store & Filesystem Persistence**: `index` and MCP/HTTP indexing scan directories, write atomic sibling temp-file renames for JSON stores (`[src/store.rs:Store::finish]`), or execute PostgreSQL DDL (`CREATE EXTENSION`, `CREATE TABLE`, `CREATE INDEX`, `DROP TABLE` on `--reset`) and transactional upserts/deletes (`[src/pg_store.rs]`).
+- **Process I/O & Network Listeners**: `serve` reads/writes JSON-RPC over `stdin`/`stdout`; `api` binds a `tiny_http` TCP listener (default `127.0.0.1:8787`) and may read `/dev/urandom` to generate an ephemeral Bearer token printed to `stderr`.
+
+## System Verification
+- Run: `cargo test` (from `embedding-gemma-2` root; runs pure-logic unit/HTTP/MCP/indexer/search/pgpass tests without requiring ONNX model files; run `PGVECTOR_TEST_URL=postgres://localhost/egm cargo test --test pg_store_tests` for PostgreSQL integration tests)

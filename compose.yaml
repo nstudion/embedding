@@ -1,0 +1,56 @@
+# Notes search stack: pgvector database + embedding-gemma-2 REST API.
+#
+#   cp .env.example .env        # then fill in the values
+#   ./scripts/download_models.sh   # or build the `full` image target instead of mounting models
+#   docker compose up -d --build
+#
+# One-off commands reuse the same image, mounts and database:
+#   docker compose run --rm egm index --dir /notes --table notes
+#   docker compose run --rm egm search --query "..." --table notes
+#   docker compose run --rm -T egm serve --table notes --allow-dir /notes    # MCP over stdio
+
+name: egm
+
+services:
+  db:
+    image: pgvector/pgvector:pg18
+    environment:
+      POSTGRES_USER: egm
+      POSTGRES_DB: egm
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
+    volumes:
+      # PostgreSQL 18 images keep data under /var/lib/postgresql/<major>/docker.
+      - pgdata:/var/lib/postgresql
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U egm -d egm"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+    restart: unless-stopped
+
+  egm:
+    build: .
+    image: embedding-gemma-2:latest
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      PGVECTOR_URL: postgres://egm@db:5432/egm
+      PGPASSWORD: ${POSTGRES_PASSWORD}
+      EGM_API_TOKEN: ${EGM_API_TOKEN:?set EGM_API_TOKEN in .env}
+      # Inside the container the API must bind 0.0.0.0; the port below is published on the
+      # host's loopback only, so it is still reachable from this machine alone.
+      EGM_LISTEN: 0.0.0.0:8787
+      EGM_ALLOW_NON_LOOPBACK: "true"
+      # Lets other compose services call http://egm:8787 (Host header check).
+      EGM_ALLOWED_HOSTS: egm
+    command: ["api", "--table", "notes", "--allow-dir", "/notes"]
+    ports:
+      - "127.0.0.1:${EGM_PORT:-8787}:8787"
+    volumes:
+      - ${MODELS_DIR:-./models}:/models:ro
+      - ${NOTES_DIR:?set NOTES_DIR in .env}:/notes:ro
+    restart: unless-stopped
+
+volumes:
+  pgdata:

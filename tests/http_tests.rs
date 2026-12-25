@@ -2,12 +2,13 @@
 
 use anyhow::Result;
 use embedding_gemma_2::http::{
-    generate_token, host_is_loopback, parse_loopback_addr, ApiRequest, ApiResponse, ApiServer,
+    generate_token, host_is_loopback, parse_listen_addr, parse_loopback_addr, ApiRequest, ApiResponse,
+    ApiServer,
 };
 use embedding_gemma_2::indexer::{EmbedError, EmbedOptions, Embedded, SourceFile};
 use embedding_gemma_2::mcp::{Embedder, McpConfig, McpServer};
 use embedding_gemma_2::store::Store;
-use embedding_gemma_2::Document;
+use embedding_gemma_2::{Document, TaskType, BASE_EMBEDDING_DIM, MODEL_ID};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::fs;
@@ -25,6 +26,28 @@ fn fake_vec(text: &str) -> Vec<f32> {
 impl Embedder for Fake {
     fn embed_query(&mut self, text: &str, _: usize) -> Result<Vec<f32>> {
         Ok(fake_vec(text))
+    }
+    fn embed_text(
+        &mut self,
+        text: &str,
+        task: TaskType,
+        title: Option<&str>,
+        dimension: usize,
+    ) -> Result<Vec<f32>> {
+        let mut out = vec![0.0_f32; dimension];
+        out[0] = match task {
+            TaskType::SearchQuery => 1.0,
+            TaskType::Document => 2.0,
+            TaskType::Raw => 3.0,
+            _ => 4.0,
+        };
+        if dimension > 1 {
+            out[1] = title.map(|t| t.len() as f32).unwrap_or(-1.0);
+        }
+        if dimension > 2 {
+            out[2] = text.len() as f32;
+        }
+        Ok(out)
     }
     fn embed_file(&mut self, _: &Path, _: usize) -> Result<Vec<f32>> {
         Ok(vec![0.0, 1.0])
@@ -102,6 +125,20 @@ fn test_non_loopback_host_is_forbidden() {
         let r = s.handle(&ApiRequest { host, ..req("GET", "/health", "") });
         assert_eq!(r.status, 403, "host {host:?}");
     }
+}
+
+#[test]
+fn test_allowed_hosts_and_non_loopback_bind() {
+    let (s, _fx) = api(false);
+    let mut s = s.with_allowed_hosts(&["EGM".to_string(), " ".to_string()]);
+    for host in ["egm:8787", "egm", "Egm:1", "localhost:8787"] {
+        assert_eq!(s.handle(&ApiRequest { host: Some(host), ..req("GET", "/health", "") }).status, 200, "{host}");
+    }
+    for host in ["egm.evil.com", "evil", "egm:abc", ""] {
+        assert_eq!(s.handle(&ApiRequest { host: Some(host), ..req("GET", "/health", "") }).status, 403, "{host}");
+    }
+    assert!(parse_listen_addr("0.0.0.0:8787", false).is_err());
+    assert!(parse_listen_addr("0.0.0.0:8787", true).is_ok());
 }
 
 #[test]
@@ -219,6 +256,139 @@ fn test_real_http_round_trip() {
 
     let (status, _) = raw_request(port, &format!("GET /v1/stats HTTP/1.1\r\nHost: localhost:{port}\r\nConnection: close\r\n\r\n"));
     assert_eq!(status, 401);
+
+    server.unblock();
+    handle.join().unwrap();
+}
+
+#[test]
+fn test_embed_endpoint_in_full_and_embed_only_modes() {
+    let (mut full, _fx) = api(false);
+    let mut embed_only = ApiServer::new_embed_only(Fake, TOKEN).unwrap();
+
+    // Health reports mode.
+    let h_full = full.handle(&ApiRequest { authorization: None, ..req("GET", "/health", "") });
+    assert_eq!(h_full.status, 200);
+    assert_eq!(h_full.body["mode"], "full");
+
+    let h_only = embed_only.handle(&ApiRequest { authorization: None, ..req("GET", "/health", "") });
+    assert_eq!(h_only.status, 200);
+    assert_eq!(h_only.body["mode"], "embed-only");
+
+    for srv in [&mut full, &mut embed_only] {
+        // Default task=search-query, dimension=768.
+        let r = srv.handle(&req("POST", "/v1/embed", r#"{"text":"OOMKilled in demo-prod"}"#));
+        assert_eq!(r.status, 200, "{}", r.body);
+        assert_eq!(r.body["model"], MODEL_ID);
+        assert_eq!(r.body["dimension"], BASE_EMBEDDING_DIM);
+        let vec = r.body["embedding"].as_array().unwrap();
+        assert_eq!(vec.len(), BASE_EMBEDDING_DIM);
+        assert_eq!(vec[0].as_f64().unwrap(), 1.0);
+        assert_eq!(vec[1].as_f64().unwrap(), -1.0);
+
+        // Document with title and custom MRL dimension.
+        let r = srv.handle(&req(
+            "POST",
+            "/v1/embed",
+            r#"{"text":"exit code 137","task":"document","title":"PodOOMKilled","dimension":256}"#,
+        ));
+        assert_eq!(r.status, 200, "{}", r.body);
+        assert_eq!(r.body["dimension"], 256);
+        let vec = r.body["embedding"].as_array().unwrap();
+        assert_eq!(vec.len(), 256);
+        assert_eq!(vec[0].as_f64().unwrap(), 2.0);
+        assert_eq!(vec[1].as_f64().unwrap(), "PodOOMKilled".len() as f64);
+
+        // Document without title (null / omitted) works.
+        let r = srv.handle(&req(
+            "POST",
+            "/v1/embed",
+            r#"{"text":"exit code 137","task":"document","title":null,"dimension":128}"#,
+        ));
+        assert_eq!(r.status, 200, "{}", r.body);
+        assert_eq!(r.body["embedding"][0].as_f64().unwrap(), 2.0);
+        assert_eq!(r.body["embedding"][1].as_f64().unwrap(), -1.0);
+    }
+}
+
+#[test]
+fn test_embed_validation_and_security() {
+    let mut s = ApiServer::new_embed_only(Fake, TOKEN).unwrap();
+
+    // Auth / Host / Method / Content-Type guards.
+    let r = s.handle(&ApiRequest { authorization: None, ..req("POST", "/v1/embed", r#"{"text":"hi"}"#) });
+    assert_eq!((r.status, code(&r)), (401, "unauthorized"));
+    let r = s.handle(&ApiRequest { host: Some("evil.example"), ..req("POST", "/v1/embed", r#"{"text":"hi"}"#) });
+    assert_eq!((r.status, code(&r)), (403, "forbidden_host"));
+    let r = s.handle(&req("GET", "/v1/embed", ""));
+    assert_eq!((r.status, code(&r)), (405, "method_not_allowed"));
+    let r = s.handle(&ApiRequest { content_type: Some("text/plain"), ..req("POST", "/v1/embed", r#"{"text":"hi"}"#) });
+    assert_eq!((r.status, code(&r)), (415, "unsupported_media_type"));
+
+    // Parameter validation.
+    for bad in [
+        r#"{}"#,
+        r#"{"text":""}"#,
+        r#"{"text":"   "}"#,
+        r#"{"text":123}"#,
+        r#"{"text":"ok","task":"unknown-task"}"#,
+        r#"{"text":"ok","task":42}"#,
+        r#"{"text":"ok","task":"search-query","title":"PodOOMKilled"}"#,
+        r#"{"text":"ok","task":"document","title":123}"#,
+        r#"{"text":"ok","dimension":0}"#,
+        r#"{"text":"ok","dimension":769}"#,
+        r#"{"text":"ok","dimension":"256"}"#,
+    ] {
+        let r = s.handle(&req("POST", "/v1/embed", bad));
+        assert_eq!((r.status, code(&r)), (400, "invalid_params"), "payload: {bad}");
+    }
+}
+
+#[test]
+fn test_embed_only_disables_store_routes() {
+    let mut s = ApiServer::new_embed_only(Fake, TOKEN).unwrap();
+    for (method, path, body) in [
+        ("GET", "/v1/stats", ""),
+        ("POST", "/v1/search", r#"{"query":"x"}"#),
+        ("POST", "/v1/search/file", r#"{"path":"/tmp/x.png"}"#),
+        ("POST", "/v1/index", ""),
+    ] {
+        let unauth = s.handle(&ApiRequest { authorization: None, ..req(method, path, body) });
+        assert_eq!((unauth.status, code(&unauth)), (401, "unauthorized"), "{method} {path}");
+
+        let authed = s.handle(&req(method, path, body));
+        assert_eq!((authed.status, code(&authed)), (404, "not_enabled"), "{method} {path}");
+    }
+}
+
+#[test]
+fn test_real_http_embed_round_trip() {
+    let mut s = ApiServer::new_embed_only(Fake, TOKEN).unwrap();
+    let server = std::sync::Arc::new(tiny_http::Server::http("127.0.0.1:0").unwrap());
+    let port = server.server_addr().to_ip().unwrap().port();
+    let srv = server.clone();
+    let handle = std::thread::spawn(move || s.serve(&srv).unwrap());
+
+    let (status, health) = raw_request(
+        port,
+        &format!("GET /health HTTP/1.1\r\nHost: localhost:{port}\r\nConnection: close\r\n\r\n"),
+    );
+    assert_eq!(status, 200);
+    assert_eq!(health["mode"], "embed-only");
+
+    let payload = r#"{"text":"connection pool exhausted","task":"document","title":"UpstreamLatency","dimension":128}"#;
+    let (status, body) = raw_request(
+        port,
+        &format!(
+            "POST /v1/embed HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {TOKEN}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+            payload.len()
+        ),
+    );
+    assert_eq!(status, 200);
+    assert_eq!(body["model"], MODEL_ID);
+    assert_eq!(body["dimension"], 128);
+    assert_eq!(body["embedding"].as_array().unwrap().len(), 128);
+    assert_eq!(body["embedding"][0].as_f64().unwrap(), 2.0);
 
     server.unblock();
     handle.join().unwrap();

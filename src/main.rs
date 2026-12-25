@@ -1,3 +1,17 @@
+//! `embedding-gemma-2` 命令列入口（基於 `clap`）。
+//!
+//! ## 子命令與對應底層模組對照表
+//! - `embed`：單筆文字／圖片／音訊轉向量（[`EmbeddingGemma`]）
+//! - `similarity`：自動判斷文字／圖片／音訊並計算跨模態餘弦相似度（[`cosine_similarity`]）
+//! - `index`：掃描目錄並透過 BLAKE3 指紋增量同步至 JSON 或 pgvector（[`indexer`] + [`store`]）
+//! - `search`：混合／向量／關鍵字搜尋（[`search::hybrid_search`]）
+//! - `serve`：啟動 stdio JSON-RPC MCP 伺服器（[`mcp::McpServer`]）
+//! - `api`：啟動 HTTP REST API，支援完整模式與 `--embed-only` 無狀態模式（[`http::ApiServer`]）
+//! - `interactive`：常駐記憶體的互動式測試 REPL
+//! - `benchmark`：評測本機推論延遲與 QPS
+//!
+//! 注意：所有啟動橫幅皆用 `eprintln!` 輸出至 `stderr`，確保 `serve` 模式的 `stdout` 保持純淨 JSON-RPC。
+
 use anyhow::{anyhow, Result};
 use clap::{Parser, Subcommand};
 use colored::Colorize;
@@ -12,7 +26,7 @@ use embedding_gemma_2::indexer::{
     embed_source, scan_dir, sync_sources, EmbedError, EmbedOptions, FileOutcome, SourceKind,
     META_CONTENT_HASH,
 };
-use embedding_gemma_2::http::{generate_token, parse_loopback_addr, ApiServer};
+use embedding_gemma_2::http::{generate_token, parse_listen_addr, ApiServer};
 use embedding_gemma_2::mcp::{McpConfig, McpServer, ModelEmbedder};
 use embedding_gemma_2::store::Store;
 use embedding_gemma_2::{cosine_similarity, EmbeddingGemma, TaskType, BASE_EMBEDDING_DIM};
@@ -29,7 +43,7 @@ use embedding_gemma_2::PgVectorStore;
 )]
 struct Cli {
     /// Path to model directory (contains model_q4.onnx, vision_encoder_q4.onnx, audio_encoder_q4.onnx, tokenizer.json)
-    #[arg(short, long, default_value = "models")]
+    #[arg(short, long, env = "EGM_MODEL_DIR", default_value = "models")]
     model_dir: PathBuf,
 
     #[command(subcommand)]
@@ -130,18 +144,38 @@ enum Commands {
         service: ServiceArgs,
     },
 
-    /// Run a local REST API (loopback only, bearer-token auth) over the same tools as `serve`
+    /// Run a local REST API (loopback only, bearer-token auth) over the same tools as `serve`,
+    /// or a stateless text-embedding-only endpoint with `--embed-only`
     Api {
         #[command(flatten)]
         service: ServiceArgs,
 
-        /// Address to listen on; must be a loopback address
-        #[arg(long, default_value = embedding_gemma_2::http::DEFAULT_LISTEN)]
+        /// Run stateless text-embedding-only API (`GET /health` + `POST /v1/embed`) without opening
+        /// any JSON or pgvector store; loads the text model eagerly on startup
+        #[arg(long, env = "EGM_EMBED_ONLY", default_value_t = false)]
+        embed_only: bool,
+
+        /// Skip loading vision and audio encoders (implied by --embed-only)
+        #[arg(long, env = "EGM_TEXT_ONLY", default_value_t = false)]
+        text_only: bool,
+
+        /// Address to listen on; must be a loopback address unless --allow-non-loopback is set
+        #[arg(long, env = "EGM_LISTEN", default_value = embedding_gemma_2::http::DEFAULT_LISTEN)]
         listen: String,
 
         /// Bearer token clients must send. If unset, a random token is generated and printed to stderr.
         #[arg(long, env = "EGM_API_TOKEN", hide_env_values = true)]
         token: Option<String>,
+
+        /// Allow binding a non-loopback address (e.g. 0.0.0.0 inside a container). The token is
+        /// still required; publish the port on the host as 127.0.0.1:PORT to stay local.
+        #[arg(long, env = "EGM_ALLOW_NON_LOOPBACK", default_value_t = false)]
+        allow_non_loopback: bool,
+
+        /// Extra hostname accepted in the Host header besides localhost/127.0.0.1/[::1]
+        /// (repeatable or comma-separated), e.g. the compose service name `egm`
+        #[arg(long = "allowed-host", env = "EGM_ALLOWED_HOSTS", value_delimiter = ',', value_name = "HOST")]
+        allowed_hosts: Vec<String>,
     },
 
     /// Search an indexed vector store using a semantic query (text, image, or audio)
@@ -201,7 +235,9 @@ enum Commands {
     },
 }
 
-/// Store and indexing options shared by the long-running servers (`serve`, `api`).
+/// 執行期間可共用的長生命週期服務設定（由 `serve` 與 `api` 兩者共用）。
+///
+/// 注意：當 `api` 帶入 `--embed-only` 時會完全跳過此結構，不打開任何 JSON 檔或 PostgreSQL 連線。
 #[derive(clap::Args)]
 struct ServiceArgs {
     /// Path to vector store JSON file (created empty if missing)
@@ -237,8 +273,8 @@ struct ServiceArgs {
 }
 
 impl ServiceArgs {
-    /// Open the store and build the tool service. Logs go to stderr.
-    fn build(self, model_dir: &Path) -> Result<McpServer<ModelEmbedder>> {
+    /// 開啟向量儲存庫並組裝 [`McpServer`]（失敗時快速報錯，日誌一律輸出至 `stderr`）。
+    fn build(self, model_dir: &Path, text_only: bool) -> Result<McpServer<ModelEmbedder>> {
         let dim = self.dimension.unwrap_or(BASE_EMBEDDING_DIM);
         #[cfg(feature = "pgvector")]
         let store = match self.db_url {
@@ -262,7 +298,12 @@ impl ServiceArgs {
                 config.allowed_dirs.iter().map(|d| d.display().to_string()).collect::<Vec<_>>().join(", ")
             }
         );
-        Ok(McpServer::new(store, ModelEmbedder::new(model_dir), config))
+        let embedder = if text_only {
+            ModelEmbedder::new_text_only(model_dir)
+        } else {
+            ModelEmbedder::new(model_dir)
+        };
+        Ok(McpServer::new(store, embedder, config))
     }
 }
 
@@ -466,28 +507,59 @@ fn main() -> Result<()> {
 
         Commands::Serve { service } => {
             // stdout carries MCP protocol messages only; everything else goes to stderr.
-            let mut server = service.build(&cli.model_dir)?;
+            let mut server = service.build(&cli.model_dir, false)?;
             eprintln!("[mcp] serving on stdio");
             let stdin = io::stdin();
             server.run(stdin.lock(), io::stdout().lock())?;
         }
 
-        Commands::Api { service, listen, token } => {
-            let addr = parse_loopback_addr(&listen)?;
+        Commands::Api {
+            service,
+            embed_only,
+            text_only,
+            listen,
+            token,
+            allow_non_loopback,
+            allowed_hosts,
+        } => {
+            let addr = parse_listen_addr(&listen, allow_non_loopback)?;
+            if !addr.ip().is_loopback() {
+                eprintln!(
+                    "[api] warning: listening on non-loopback {addr}; anyone who can reach this port and has the token can use the API"
+                );
+            }
+            // 未指定 token 時自動產生一組 256-bit 隨機 token 並印在 stderr，方便本機快速測試。
             let (token, generated) = match token.filter(|t| !t.is_empty()) {
                 Some(t) => (t, false),
                 None => (generate_token()?, true),
             };
-            let mut api = ApiServer::new(service.build(&cli.model_dir)?, &token)?;
+            // --embed-only：無狀態純文字模式，啟動時預熱文字模型；
+            // 一般模式：透過 ServiceArgs 開啟 JSON / pgvector store，模型等第一次推論才載入。
+            let mut api = if embed_only {
+                let mut embedder = ModelEmbedder::new_text_only(&cli.model_dir);
+                embedder.warmup()?;
+                eprintln!("[api] mode: embed-only (text-only, stateless)");
+                ApiServer::new_embed_only(embedder, &token)?
+            } else {
+                ApiServer::new(service.build(&cli.model_dir, text_only)?, &token)?
+            }
+            .with_allowed_hosts(&allowed_hosts);
             let http = tiny_http::Server::http(addr)
                 .map_err(|e| anyhow!("Failed to listen on {addr}: {e}"))?;
             eprintln!("[api] listening on http://{addr}");
             if generated {
                 eprintln!("[api] token (set EGM_API_TOKEN to keep it fixed): {token}");
             }
-            eprintln!(
-                "[api] try: curl -s -H \"Authorization: Bearer $TOKEN\" http://{addr}/v1/stats"
-            );
+            if embed_only {
+                eprintln!(
+                    "[api] try: curl -s -H \"Authorization: Bearer $TOKEN\" -H \"Content-Type: application/json\" \
+                     -d '{{\"text\":\"hello\"}}' http://{addr}/v1/embed"
+                );
+            } else {
+                eprintln!(
+                    "[api] try: curl -s -H \"Authorization: Bearer $TOKEN\" http://{addr}/v1/stats"
+                );
+            }
             api.serve(&http)?;
         }
 
@@ -522,7 +594,7 @@ fn main() -> Result<()> {
             }
 
             let start = Instant::now();
-            // Keyword-only text search needs no embedding, so skip loading the model.
+            // 純關鍵字搜尋且切出有效詞時完全不需產生向量，刻意跳過載入 ONNX 模型以達成毫秒級回應。
             let keyword_only = mode == SearchMode::Keyword
                 && image.is_none()
                 && audio.is_none()
@@ -741,7 +813,7 @@ fn main() -> Result<()> {
     Ok(())
 }
 
-/// Automatically detects whether an item is an image file, audio file, or text string, and embeds it
+/// 依輸入字串是否為實際存在的圖片／音訊檔案路徑，自動決定呼叫圖片、音訊或文字編碼器。
 fn encode_item_auto(
     model: &mut EmbeddingGemma,
     item: &str,

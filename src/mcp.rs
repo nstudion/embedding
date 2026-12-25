@@ -1,18 +1,15 @@
-//! Model Context Protocol server over stdio, so AI clients (Claude Desktop, Claude Code,
-//! ...) can search and index the note store.
+//! MCP (Model Context Protocol) stdio 伺服器，以及跨模組共用的 [`Embedder`] 抽象層。
 //!
-//! Transport: newline-delimited JSON-RPC 2.0 on stdin/stdout (stdout carries protocol
-//! messages only; logs go to stderr). Implemented by hand, synchronously, because the sync
-//! `postgres` client and ONNX sessions don't mix with an async runtime.
+//! ## 為什麼是同步實作（不用 tokio）？
+//! 本專案底層使用的同步 `postgres` crate 若在 async runtime 內執行會 panic，
+//! 且 ONNX Runtime `Session::run` 本身需要 `&mut self` 循序推論，因此採純同步
+//! 「一行一 JSON-RPC 2.0」設計；`stdout` 只寫協定訊息，所有日誌一律寫到 `stderr`。
 //!
-//! Tools:
-//! - `search_notes`: hybrid (vector + keyword) search with a text query
-//! - `search_by_file`: cross-modal search with an image or audio file
-//! - `index_folder`: incremental indexing of a folder
-//! - `index_stats`: what the index holds
-//!
-//! File access is limited to `allowed_dirs`: `index_folder` and `search_by_file` only accept
-//! paths inside them, and are not offered at all when the list is empty.
+//! ## 在導讀中的定位
+//! - 若你只看 `nstudion-sre-agent` 熱路徑：先看本檔前 120 行的 [`Embedder`] 與 [`ModelEmbedder`]
+//!   （包含 `new_text_only`、`warmup`、`embed_text`）。
+//! - 若你想了解筆記助理 MCP 工具：往下看 [`McpServer`] 提供的四個工具
+//!   `search_notes`、`index_stats`、`search_by_file`、`index_folder`（後兩者受 `--allow-dir` 沙盒保護）。
 
 use anyhow::{anyhow, Context, Result};
 use serde_json::{json, Value};
@@ -29,45 +26,80 @@ use crate::search::{hybrid_search, keyword_terms, HybridHit, SearchMode};
 use crate::store::Store;
 use crate::task::TaskType;
 
-/// Protocol revisions this server speaks, newest first.
+/// 本 server 支援的 MCP 協定版本清單（由新到舊）。
 pub const SUPPORTED_PROTOCOL_VERSIONS: &[&str] = &["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
 pub const SERVER_NAME: &str = "embedding-gemma-2";
 pub const MAX_TOP_K: usize = 50;
 pub const DEFAULT_TOP_K: usize = 5;
 
-// JSON-RPC error codes.
+// JSON-RPC 2.0 標準錯誤碼。
 const PARSE_ERROR: i64 = -32700;
 const INVALID_REQUEST: i64 = -32600;
 const METHOD_NOT_FOUND: i64 = -32601;
 const INVALID_PARAMS: i64 = -32602;
 
-/// What the server needs from the embedding model. [`ModelEmbedder`] is the real one;
-/// tests substitute a fake.
+/// 向量推論抽象介面（同時被 [`McpServer`] 與 [`crate::http::ApiServer`] 共用）。
+///
+/// 實際環境由 [`ModelEmbedder`] 實作；測試則可注入輕量 Fake（不需載入 166 MB 模型檔）。
 pub trait Embedder {
-    /// Embed a text search query at `dimension`.
+    /// 以 `SearchQuery` 前綴將查詢字串向量化並截斷至 `dimension`。
     fn embed_query(&mut self, text: &str, dimension: usize) -> Result<Vec<f32>>;
-    /// Embed an image or audio file as a query at `dimension`.
+    /// 依指定任務前綴（若為 `TaskType::Document` 可選填 `title`）將文字向量化。
+    fn embed_text(
+        &mut self,
+        text: &str,
+        task: TaskType,
+        title: Option<&str>,
+        dimension: usize,
+    ) -> Result<Vec<f32>> {
+        let _ = (task, title);
+        self.embed_query(text, dimension)
+    }
+    /// 將圖片或音訊檔案編碼為查詢向量。
     fn embed_file(&mut self, path: &Path, dimension: usize) -> Result<Vec<f32>>;
-    /// Embed a source file for indexing.
+    /// 將索引掃描到的單一來源檔案切塊並向量化。
     fn embed_source(&mut self, file: &SourceFile, opts: EmbedOptions) -> Result<Embedded, EmbedError>;
 }
 
-/// [`Embedder`] backed by [`EmbeddingGemma`], loaded on first use (keyword-only searches
-/// and no-op index runs never load it).
+/// 由 [`EmbeddingGemma`] 實作的預設推論器，支援延遲載入（lazy load）與啟動預熱（[`Self::warmup`]）。
+///
+/// - `api`（非 `--embed-only`）與 `serve` 模式採延遲載入，純關鍵字搜尋時不會花時間載模型。
+/// - `api --embed-only` 則會在啟動時呼叫 `warmup()`，確保模型有誤立即失敗（fail fast）。
 pub struct ModelEmbedder {
     model_dir: PathBuf,
+    text_only: bool,
     model: Option<EmbeddingGemma>,
 }
 
 impl ModelEmbedder {
+    /// 建立完整多模態推論器（首次推論時才載入模型）。
     pub fn new(model_dir: impl Into<PathBuf>) -> Self {
-        Self { model_dir: model_dir.into(), model: None }
+        Self { model_dir: model_dir.into(), text_only: false, model: None }
+    }
+
+    /// 建立純文字推論器：只載入文字骨幹，跳過視覺與音訊編碼器。
+    pub fn new_text_only(model_dir: impl Into<PathBuf>) -> Self {
+        Self { model_dir: model_dir.into(), text_only: true, model: None }
+    }
+
+    /// 於啟動時強制預先載入模型，避免模型缺失或損毀時 `/health` 假陽性通過。
+    pub fn warmup(&mut self) -> Result<()> {
+        self.model().map(|_| ())
     }
 
     fn model(&mut self) -> Result<&mut EmbeddingGemma> {
         if self.model.is_none() {
-            eprintln!("[mcp] loading model from {}", self.model_dir.display());
-            self.model = Some(EmbeddingGemma::new(&self.model_dir)?);
+            eprintln!(
+                "[mcp] loading {}model from {}",
+                if self.text_only { "text-only " } else { "" },
+                self.model_dir.display()
+            );
+            let loaded = if self.text_only {
+                EmbeddingGemma::new_text_only(&self.model_dir)?
+            } else {
+                EmbeddingGemma::new(&self.model_dir)?
+            };
+            self.model = Some(loaded);
         }
         Ok(self.model.as_mut().expect("model just loaded"))
     }
@@ -76,6 +108,20 @@ impl ModelEmbedder {
 impl Embedder for ModelEmbedder {
     fn embed_query(&mut self, text: &str, dimension: usize) -> Result<Vec<f32>> {
         self.model()?.encode(text, TaskType::SearchQuery, Some(dimension))
+    }
+
+    fn embed_text(
+        &mut self,
+        text: &str,
+        task: TaskType,
+        title: Option<&str>,
+        dimension: usize,
+    ) -> Result<Vec<f32>> {
+        let model = self.model()?;
+        match task {
+            TaskType::Document => model.encode_document(title, text, Some(dimension)),
+            other => model.encode(text, other, Some(dimension)),
+        }
     }
 
     fn embed_file(&mut self, path: &Path, dimension: usize) -> Result<Vec<f32>> {
@@ -93,17 +139,17 @@ impl Embedder for ModelEmbedder {
     }
 }
 
-/// Server settings.
+/// MCP 與工具執行設定（含檔案沙盒允許目錄清單）。
 pub struct McpConfig {
-    /// Canonicalized directories that `index_folder` / `search_by_file` may touch.
+    /// 經 `canonicalize()` 解析後的允許目錄；只有這些目錄內的檔案能被 `index_folder` / `search_by_file` 讀取。
     pub allowed_dirs: Vec<PathBuf>,
     pub embed_options: EmbedOptions,
-    /// Text files larger than this are skipped by `index_folder`.
+    /// `index_folder` 會跳過大於此上限的文字檔（圖片與音訊不受此限）。
     pub max_text_bytes: u64,
 }
 
 impl McpConfig {
-    /// Canonicalize `dirs` (each must exist and be a directory).
+    /// 將每個傳入路徑轉為真實規範路徑（解析符號連結並確認皆為存在目錄）。
     pub fn new(dirs: &[PathBuf], embed_options: EmbedOptions, max_text_bytes: u64) -> Result<Self> {
         let allowed_dirs = dirs
             .iter()
@@ -121,16 +167,16 @@ impl McpConfig {
     }
 }
 
-/// Error from running a tool. Over MCP, `InvalidParams` / `NotFound` become JSON-RPC
-/// errors and `Failed` becomes a tool result with `isError: true` (so the model can see it
-/// and adjust); over HTTP they map to 400 / 404 / 500.
+/// 工具執行錯誤分類（同一錯誤型別在 MCP 與 HTTP 會對應成不同層級的錯誤）：
+/// - MCP：`InvalidParams` / `NotFound` 轉為 JSON-RPC protocol error；`Failed` 轉為 `isError: true` 回傳給模型自省修正。
+/// - HTTP：分別對應 HTTP `400`、`404`、`500`。
 #[derive(Debug)]
 pub enum ToolError {
-    /// Bad or missing arguments, or a path outside the allowed folders.
+    /// 參數缺漏／格式錯誤，或檔案路徑越出 `--allow-dir` 沙盒範圍。
     InvalidParams(String),
-    /// No such tool, or a file tool on a server started without allowed folders.
+    /// 查無該工具，或未設定 `--allow-dir` 卻呼叫檔案工具。
     NotFound(String),
-    /// The tool ran and failed (model missing, database error, ...).
+    /// 執行期間失敗（例如模型載入失敗、資料庫錯誤）。
     Failed(String),
 }
 
@@ -140,6 +186,7 @@ impl From<anyhow::Error> for ToolError {
     }
 }
 
+/// MCP 伺服器核心狀態機，同時充當 HTTP server Full 模式的底層工具排程器。
 pub struct McpServer<E: Embedder> {
     store: Store,
     embedder: E,
@@ -155,7 +202,11 @@ impl<E: Embedder> McpServer<E> {
         &self.embedder
     }
 
-    /// Serve newline-delimited JSON-RPC from `input` to `output` until EOF.
+    pub fn embedder_mut(&mut self) -> &mut E {
+        &mut self.embedder
+    }
+
+    /// 持續讀取 `input`（stdin）每一行 JSON-RPC 請求並將回應寫入 `output`（stdout），直到 EOF。
     pub fn run<R: BufRead, W: Write>(&mut self, input: R, mut output: W) -> Result<()> {
         for line in input.lines() {
             let line = line.context("Failed to read from stdin")?;
@@ -170,7 +221,7 @@ impl<E: Embedder> McpServer<E> {
         Ok(())
     }
 
-    /// Handle one raw line; returns the response to write, if any.
+    /// 解析並處理單行 JSON（支援單筆物件與 JSON-RPC batch 陣列）。
     pub fn handle_line(&mut self, line: &str) -> Option<Value> {
         match serde_json::from_str::<Value>(line) {
             Ok(Value::Array(batch)) => {
@@ -183,7 +234,7 @@ impl<E: Embedder> McpServer<E> {
         }
     }
 
-    /// Handle one JSON-RPC message. Notifications (no `id`) and responses get no reply.
+    /// 分派單筆 JSON-RPC 訊息；無 `id` 的 notification 或單純回應不產生回覆（回傳 `None`）。
     pub fn handle_message(&mut self, msg: &Value) -> Option<Value> {
         let id = msg.get("id").cloned();
         let Some(method) = msg.get("method").and_then(Value::as_str) else {
@@ -306,8 +357,7 @@ impl<E: Embedder> McpServer<E> {
         tools
     }
 
-    /// Run a tool by name. Returns the MCP tool result (`content` + `structuredContent`).
-    /// Shared by the MCP and HTTP front-ends.
+    /// 依名稱執行工具並回傳 MCP 格式結果（含給模型讀的 `content` 與給程式讀的 `structuredContent`），由 MCP 與 REST API 共用。
     pub fn run_tool(&mut self, name: &str, args: &Value) -> Result<Value, ToolError> {
         let file_tools = !self.config.allowed_dirs.is_empty();
         match name {
@@ -457,8 +507,7 @@ impl<E: Embedder> McpServer<E> {
         Ok(json!({ "content": [{ "type": "text", "text": text }], "structuredContent": structured }))
     }
 
-    /// Read `args[key]` as a path and require it to be inside an allowed directory
-    /// (after resolving symlinks and `..`).
+    /// 從 `args[key]` 讀取路徑並驗證其真實路徑（解析 symlink 與 `..` 後）確實位於 `allowed_dirs` 內，防止目錄穿越攻擊。
     fn allowed_path(&self, args: &Value, key: &str) -> Result<PathBuf, ToolError> {
         let raw = args
             .get(key)

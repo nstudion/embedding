@@ -1,16 +1,15 @@
-//! Incremental indexing of a directory into a vector store.
+//! 目錄增量索引引擎（Incremental Indexer）。
 //!
-//! Every stored [`Document`] carries two metadata keys that tie it to its source file:
-//! [`META_FILE_PATH`] (absolute path, the "source key") and [`META_CONTENT_HASH`]
-//! (a [`fingerprint`] of the file bytes plus [`INDEXER_VERSION`]). [`sync_sources`]
-//! compares a fresh directory scan with those fingerprints and only re-embeds what changed:
+//! ## 運作機制
+//! 每筆寫入向量庫的 [`Document`] 都會被貼上兩個 metadata key：
+//! - [`META_FILE_PATH`]：來源檔案的規範化絕對路徑（作為來源主鍵）
+//! - [`META_CONTENT_HASH`]：`BLAKE3(INDEXER_VERSION + '\0' + 檔案內容位元組)`
 //!
-//! - fingerprint unchanged → skip
-//! - new or changed file → embed, then atomically replace all of that file's documents
-//! - file gone from the scan (under the scanned root) → remove its documents
-//!
-//! The store side is the [`IndexStore`] trait, implemented by the JSON
-//! [`VectorStore`](crate::VectorStore) and the pgvector store.
+//! [`sync_sources`] 比對磁碟掃描結果與庫內指紋：
+//! - **指紋相同**：直接跳過（完全不載入 ONNX 模型，1 秒內同步完成）。
+//! - **新增或變動**：重新切塊／分段編碼，再以原子方式整批替換該檔案的舊片段（檔案變短時多餘舊片段會一併清除）。
+//! - **檔案已刪除**：只移除「本次掃描根目錄底下」已消失的檔案，讓多個資料夾能安全共用同一個索引庫。
+//! - **編碼器未載入**：回傳 [`Embedded::Skip`]，保留庫內既有文件不被誤刪。
 
 use anyhow::{anyhow, Context, Result};
 use std::collections::{HashMap, HashSet};
@@ -28,11 +27,10 @@ pub const META_FILE_PATH: &str = "file_path";
 /// Metadata key holding the source fingerprint.
 pub const META_CONTENT_HASH: &str = "content_hash";
 
-/// Bump when chunking, segmenting, prompt formatting or document layout changes,
-/// so existing indexes re-embed every file on the next sync.
+/// 索引格式版本指紋：每當切塊大小、音訊分段規則或文件格式改變時遞增此字串，即可觸發下次同步自動重建。
 pub const INDEXER_VERSION: &str = "egm-indexer-1;text-chunk=600;audio-seg=10s/1s";
 
-/// Target size of a text chunk, in Unicode characters.
+/// 單一文字切塊（chunk）的目標長度（以 Unicode 字元數計算）。
 pub const TEXT_CHUNK_CHARS: usize = 600;
 
 pub const TEXT_EXTENSIONS: &[&str] = &[
@@ -41,15 +39,13 @@ pub const TEXT_EXTENSIONS: &[&str] = &[
 ];
 pub const IMAGE_EXTENSIONS: &[&str] = &["jpg", "jpeg", "png", "webp", "ppm", "bmp", "gif", "tiff"];
 
-/// Storage operations the incremental indexer needs.
+/// 增量索引所依賴的後端儲存抽象介面（由 `VectorStore`、`PgVectorStore`、`Store` 實作）。
 pub trait IndexStore {
-    /// Map of source key → fingerprint for every source in the store.
-    /// The fingerprint is `None` when the source's documents lack a hash or disagree
-    /// (e.g. written by an older version), which forces a re-embed.
+    /// 取得庫內每個來源路徑對應的內容指紋；若缺乏指紋或同來源多片段指紋不一致則為 `None`（觸發重建）。
     fn source_fingerprints(&mut self) -> Result<HashMap<String, Option<String>>>;
-    /// Atomically delete all documents of `source` and insert `docs`.
+    /// 原子性地刪除 `source` 所有舊文件並寫入新版 `docs`。
     fn replace_source(&mut self, source: &str, docs: Vec<Document>) -> Result<()>;
-    /// Delete all documents of `source`.
+    /// 刪除 `source` 對應的所有文件。
     fn remove_source(&mut self, source: &str) -> Result<()>;
 }
 
@@ -82,14 +78,14 @@ pub enum Embedded {
     Skip(String),
 }
 
-/// Error from an embed callback passed to [`sync_sources`].
+/// `embed` 回呼回傳的錯誤等級，決定同步要跳過單檔還是立刻中止：
+/// - `File`：單一檔案損毀或無法解碼，移除該檔過期片段後繼續同步其他檔案。
+/// - `Fatal`：模型本身載入失敗等致命問題，立即中止整輪同步（已更新的檔案仍維持一致）。
 #[derive(Debug)]
 pub enum EmbedError {
-    /// This file could not be embedded (corrupt, unsupported...). Its stale documents are
-    /// removed and the sync continues.
+    /// 單檔失敗（會清除該檔既有過期資料並繼續）。
     File(anyhow::Error),
-    /// The embedder itself is unusable (e.g. the model failed to load). The sync stops and
-    /// returns this error; documents already replaced stay consistent.
+    /// 致命錯誤（立即中止同步）。
     Fatal(anyhow::Error),
 }
 
@@ -123,9 +119,9 @@ pub enum FileOutcome {
     Failed,
 }
 
-/// Canonicalize `root` and list indexable files under it (sorted, so runs are deterministic).
-/// Text files larger than `max_text_bytes` are left out. Hidden files and directories
-/// (names starting with `.`) are skipped.
+/// 規範化 `root` 路徑並遞迴列出可索引檔案（依檔名排序以確保重現性）。
+///
+/// 隱藏檔／隱藏資料夾（`.` 開頭如 `.git`、`.obsidian`）會被跳過；`max_text_bytes` 只限制文字檔大小，圖片與音訊不限。
 pub fn scan_dir(root: &Path, max_text_bytes: u64) -> Result<(PathBuf, Vec<SourceFile>)> {
     let root = root
         .canonicalize()
@@ -162,7 +158,7 @@ pub fn scan_dir(root: &Path, max_text_bytes: u64) -> Result<(PathBuf, Vec<Source
     Ok((root, files))
 }
 
-/// Content fingerprint of a source file: BLAKE3 over [`INDEXER_VERSION`] and the file bytes.
+/// 計算來源檔的內容指紋：`BLAKE3(INDEXER_VERSION || 0x00 || file_bytes)`。
 pub fn fingerprint(bytes: &[u8]) -> String {
     let mut hasher = blake3::Hasher::new();
     hasher.update(INDEXER_VERSION.as_bytes());
@@ -266,9 +262,9 @@ pub struct EmbedOptions {
     pub batch_size: usize,
 }
 
-/// Embed one source file with the model: text → ~600-char chunks, image → one document,
-/// audio → one document per ~10 s segment. Returns [`Embedded::Skip`] when the needed
-/// encoder is not loaded, so existing documents are kept.
+/// 將單一來源檔交給模型編碼：文字檔依段落／句號切塊批次編碼、圖片產生 1 筆、長音訊每 10 秒段產生 1 筆。
+///
+/// 若所需的視覺或音訊編碼器未載入，回傳 [`Embedded::Skip`] 以保留舊索引不被誤刪。
 pub fn embed_source(
     model: &mut EmbeddingGemma,
     file: &SourceFile,
@@ -398,8 +394,8 @@ where
     out
 }
 
-/// Split text into chunks of roughly `max_chars` Unicode characters:
-/// by paragraph first, then by sentence for oversized paragraphs.
+/// 以 Unicode 字元數為單位將長文字切成約 `max_chars` 大小的片段：
+/// 優先沿 `\n\n` 段落切分；若單一段落本身就超長，再退而依中英文句末標點切分。
 pub fn chunk_text(text: &str, max_chars: usize) -> Vec<String> {
     let char_count = text.chars().count();
     if char_count <= max_chars {

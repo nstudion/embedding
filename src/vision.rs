@@ -1,3 +1,15 @@
+//! 純 Rust 影像前處理與 Gemma 4 視覺編碼器（`vision_encoder_q4.onnx`）。
+//!
+//! ## 資料流總覽
+//! ```text
+//! 原始圖片 ─▶ 等比例縮放至 48 的倍數 (Catmull-Rom) ─▶ RGB 歸一化 [0, 1]
+//!         ─▶ 切為 16×16 Patch + 2D 網格位置編碼 (pixel_position_ids)
+//!         ─▶ 補齊至 MAX_PATCHES (2520) ─▶ VisionEncoder ONNX ─▶ [num_soft_tokens, 512]
+//! ```
+//!
+//! 之所以縮放目標邊長必須是 `48`（`16 × 3`）的倍數，是因為視覺編碼器內部會把每 `3×3` 個
+//! `16×16` patch 做一次空間 pooling 濃縮成 1 個 soft token（單張圖最多產生 280 個 soft tokens）。
+
 use anyhow::{anyhow, Result};
 use image::{imageops::FilterType, DynamicImage, GenericImageView};
 use ndarray::Array2;
@@ -7,19 +19,24 @@ use ort::session::Session;
 use ort::value::Value;
 use std::path::Path;
 
+/// 每個影像 patch 的邊長（像素）。
 pub const PATCH_SIZE: u32 = 16;
+/// 視覺編碼器空間降採樣（pooling）的核大小：每 `3×3 = 9` 個 patch 聚合成 1 個 soft token。
 pub const POOLING_KERNEL_SIZE: u32 = 3;
+/// 單張圖片最多輸出的 soft token 數量（對應 `models/config.json` 的 `vision_soft_tokens_per_image`）。
 pub const MAX_SOFT_TOKENS: u32 = 280;
+/// 單張圖片允許的最大 patch 數：`280 × 9 = 2,520`。
 pub const MAX_PATCHES: u32 = MAX_SOFT_TOKENS * (POOLING_KERNEL_SIZE * POOLING_KERNEL_SIZE); // 2520
+/// 單一 patch 展平後的維度：`16 × 16 × 3 (RGB) = 768`。
 pub const PATCH_DIM: usize = (PATCH_SIZE * PATCH_SIZE * 3) as usize; // 768
 
-/// Vision encoder session wrapper
+/// 封裝視覺 ONNX Session 的編碼器，負責把圖片轉成主模型可吃的 soft tokens。
 pub struct VisionEncoder {
     session: Session,
 }
 
 impl VisionEncoder {
-    /// Load vision encoder from ONNX file
+    /// 從 ONNX 檔案載入視覺編碼器（強制 CPU 執行以避免 macOS CoreML 問題）。
     pub fn new<P: AsRef<Path>>(
         model_path: P,
         env: &ort::environment::Environment,
@@ -42,13 +59,13 @@ impl VisionEncoder {
         Ok(Self { session })
     }
 
-    /// Encode an image into multimodal vision features of shape [num_soft_tokens, 512]
+    /// 讀取圖片檔案並編碼為形狀 `[num_soft_tokens, 512]` 的視覺特徵張量與 token 數。
     pub fn encode_image<P: AsRef<Path>>(&mut self, image_path: P) -> Result<(Array2<f32>, usize)> {
         let img = image::open(image_path)?;
         self.encode_dynamic_image(&img)
     }
 
-    /// Encode a pre-loaded DynamicImage
+    /// 對已載入記憶體的 `DynamicImage` 執行 Gemma 4 影像前處理與視覺編碼器推論。
     pub fn encode_dynamic_image(&mut self, img: &DynamicImage) -> Result<(Array2<f32>, usize)> {
         let (width, height) = img.dimensions();
         let (target_w, target_h) = get_aspect_ratio_preserving_size(
@@ -59,7 +76,7 @@ impl VisionEncoder {
             POOLING_KERNEL_SIZE,
         )?;
 
-        // Resize image to target dimensions
+        // 使用 Catmull-Rom 雙三次插值縮放，與 Hugging Face 前處理器的 bicubic 曲線對齊。
         let resized = img.resize_exact(target_w, target_h, FilterType::CatmullRom);
         let rgb_img = resized.to_rgb8();
 
@@ -68,12 +85,12 @@ impl VisionEncoder {
         let num_patches = (num_patches_h * num_patches_w) as usize;
         let num_soft_tokens = num_patches / (POOLING_KERNEL_SIZE * POOLING_KERNEL_SIZE) as usize;
 
-        // Allocate buffers for max_patches
+        // 預先配置固定長度 MAX_PATCHES (2520) 的緩衝區；未用到的 padding patch 位置填 (-1, -1)。
         let total_pixels = MAX_PATCHES as usize * PATCH_DIM;
         let mut pv_vec = vec![0.0f32; total_pixels];
         let mut pos_vec = vec![-1i64; MAX_PATCHES as usize * 2];
 
-        // Extract patches in row-major order: [patch_y, patch_x]
+        // 依列優先順序（row-major: [patch_y, patch_x]）擷取每個 16x16 patch 與其 2D 網格座標。
         let mut patch_idx = 0;
         for py in 0..num_patches_h {
             for px in 0..num_patches_w {
@@ -137,7 +154,9 @@ impl VisionEncoder {
     }
 }
 
-/// Compute target dimensions preserving aspect ratio according to Gemma 4 vision specs
+/// 依 Gemma 4 視覺規格計算「保持長寬比且對齊 `patch_size × pooling_kernel_size` (48) 倍數」的縮放尺寸。
+///
+/// 確保總 patch 數不超過 `max_patches` (2520)，同時避免極端細長圖片導致其中一邊縮成 0。
 pub fn get_aspect_ratio_preserving_size(
     height: u32,
     width: u32,

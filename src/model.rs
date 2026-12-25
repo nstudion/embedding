@@ -1,3 +1,20 @@
+//! EmbeddingGemma 2 多模態核心推論引擎（基於 ONNX Runtime `ort`）。
+//!
+//! ## 資料流總覽
+//! ```text
+//! 文字輸入 ─▶ TaskType 前綴 ─▶ HF Tokenizer (padding/truncation) ─┐
+//! 圖片輸入 ─▶ VisionEncoder (soft tokens) ─▶ 序列組裝 (BOI/EOI) ───┼─▶ 主模型 5-input ONNX Session
+//! 音訊輸入 ─▶ AudioEncoder (soft tokens)  ─▶ 序列組裝 (BOA/EOA) ───┘         │
+//!                                                                            ▼
+//!                                     MRL 維度截斷 + L2 正規化 ◀── sentence_embedding (768 維)
+//! ```
+//!
+//! ## 重要設計契約
+//! - **五輸入契約**：主模型每次 `session.run` 都必須同時傳入 `input_ids`、`attention_mask`、
+//!   `image_features`、`video_features`、`audio_features`，未使用的模態需給空 `(0, 512)` 張量。
+//! - **Text-only 模式**：[`EmbeddingGemma::new_text_only`] 只載入語言主幹（~166 MB Q4）與
+//!   `tokenizer.json`，略過 ~285 MB 的視覺／音訊編碼器，適合 `--embed-only` 微服務。
+
 use anyhow::{anyhow, Result};
 use ndarray::Array2;
 use ort::inputs;
@@ -12,27 +29,39 @@ use crate::audio::{self, AudioEncoder};
 use crate::task::TaskType;
 use crate::vision::VisionEncoder;
 
+/// 預設最大序列長度（EmbeddingGemma 2 支援至 8,192 tokens）。
 pub const DEFAULT_MAX_LENGTH: usize = 8192;
+/// EmbeddingGemma 2 原生輸出向量維度（支援透過 MRL 向下截斷）。
 pub const BASE_EMBEDDING_DIM: usize = 768;
+/// 回傳給呼叫端的模型識別名稱（例如供 `nstudion-sre-agent` 記錄模型版本）。
+pub const MODEL_ID: &str = "embeddinggemma-2";
 
-// Gemma 4 Special Token IDs
+// ── Gemma 4 多模態特殊 Token ID（對應 models/config.json）────────────────────────
+/// Sentence begin token (`<bos>`).
 pub const BOS_TOKEN_ID: i64 = 2;
+/// Sentence end token (`<eos>`).
 pub const EOS_TOKEN_ID: i64 = 1;
+/// Begin-of-image marker (`<|image>`).
 pub const BOI_TOKEN_ID: i64 = 255999;   // <|image>
+/// Image soft-token placeholder (`<|image|>`), repeated `num_soft_tokens` times.
 pub const IMAGE_TOKEN_ID: i64 = 258880; // <|image|>
+/// End-of-image marker (`<image|>`).
 pub const EOI_TOKEN_ID: i64 = 258882;   // <image|>
+/// Begin-of-audio marker (`<|audio>`).
 pub const BOA_TOKEN_ID: i64 = 256000;   // <|audio>
+/// Audio soft-token placeholder (`<|audio|>`), repeated `num_soft_tokens` times.
 pub const AUDIO_TOKEN_ID: i64 = 258881; // <|audio|>
+/// End-of-audio marker (`<audio|>`).
 pub const EOA_TOKEN_ID: i64 = 258883;   // <audio|>
 
-/// Which media encoder produced the soft-token features passed to the main model.
+/// 標記送進 [`EmbeddingGemma::run_media`] 的媒體模態來源。
 #[derive(Debug, Clone, Copy)]
 enum Media {
     Image,
     Audio,
 }
 
-/// Embedding of one time window of a longer recording.
+/// 長錄音分段編碼的單一時段結果（供建立可定位時間戳的音訊索引）。
 #[derive(Debug, Clone)]
 pub struct AudioSegment {
     pub start_secs: f32,
@@ -40,10 +69,11 @@ pub struct AudioSegment {
     pub embedding: Vec<f32>,
 }
 
+// ONNX Runtime 環境在整個 process 內只能初始化一次；使用 OnceLock + Mutex 雙重檢查確保執行緒安全。
 static GLOBAL_ENV: OnceLock<ort::environment::Environment> = OnceLock::new();
 static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-/// Returns the process-global ONNX Runtime environment
+/// 取得或初始化 process 全域共用的 ONNX Runtime 環境。
 pub fn get_or_init_env() -> Result<&'static ort::environment::Environment> {
     if let Some(env) = GLOBAL_ENV.get() {
         return Ok(env);
@@ -59,7 +89,10 @@ pub fn get_or_init_env() -> Result<&'static ort::environment::Environment> {
     Ok(GLOBAL_ENV.get().expect("Global environment was just set"))
 }
 
-/// EmbeddingGemma 2 Multimodal Inference Engine
+/// EmbeddingGemma 2 多模態推論引擎。
+///
+/// 持有 Hugging Face `Tokenizer`、主語言骨幹 `Session`，以及選配的 `VisionEncoder` / `AudioEncoder`。
+/// 因為 `ort::Session::run` 需要 `&mut self`，所有編碼方法皆採可變借用（呼叫端序列化執行）。
 pub struct EmbeddingGemma {
     tokenizer: Tokenizer,
     session: Session,
@@ -68,22 +101,27 @@ pub struct EmbeddingGemma {
     max_length: usize,
 }
 
+/// 在模型目錄中尋找主文字模型（優先選 `model_q4.onnx`，次選 `model.onnx`）與 `tokenizer.json`。
+fn locate_text_model(dir: &Path) -> Result<(PathBuf, PathBuf)> {
+    let tokenizer_path = dir.join("tokenizer.json");
+    let model_path = if dir.join("model_q4.onnx").exists() {
+        dir.join("model_q4.onnx")
+    } else if dir.join("model.onnx").exists() {
+        dir.join("model.onnx")
+    } else {
+        return Err(anyhow!(
+            "No model file found in {}. Expected model_q4.onnx or model.onnx",
+            dir.display()
+        ));
+    };
+    Ok((model_path, tokenizer_path))
+}
+
 impl EmbeddingGemma {
-    /// Load model from a directory containing `model_q4.onnx` (or `model.onnx`) and `tokenizer.json`
+    /// 從模型目錄載入完整多模態引擎；視覺／音訊編碼器若不存在則維持 `None` 而不報錯。
     pub fn new<P: AsRef<Path>>(model_dir: P) -> Result<Self> {
         let dir = model_dir.as_ref();
-        let tokenizer_path = dir.join("tokenizer.json");
-
-        let model_path = if dir.join("model_q4.onnx").exists() {
-            dir.join("model_q4.onnx")
-        } else if dir.join("model.onnx").exists() {
-            dir.join("model.onnx")
-        } else {
-            return Err(anyhow!(
-                "No model file found in {}. Expected model_q4.onnx or model.onnx",
-                dir.display()
-            ));
-        };
+        let (model_path, tokenizer_path) = locate_text_model(dir)?;
 
         let vision_path = if dir.join("vision_encoder_q4.onnx").exists() {
             Some(dir.join("vision_encoder_q4.onnx"))
@@ -110,7 +148,13 @@ impl EmbeddingGemma {
         )
     }
 
-    /// Load model with explicit paths to all modal encoders
+    /// 僅載入純文字骨幹與 tokenizer，略過視覺和音訊編碼器（給 `--embed-only` / `--text-only` 用，省約 285 MB）。
+    pub fn new_text_only<P: AsRef<Path>>(model_dir: P) -> Result<Self> {
+        let (model_path, tokenizer_path) = locate_text_model(model_dir.as_ref())?;
+        Self::new_with_components(model_path, tokenizer_path, None, None, DEFAULT_MAX_LENGTH)
+    }
+
+    /// 以明確檔案路徑初始化各模態編碼器，並設定 tokenizer 截斷上限與 ONNX Session。
     pub fn new_with_components<P1: AsRef<Path>, P2: AsRef<Path>>(
         model_path: P1,
         tokenizer_path: P2,
@@ -141,7 +185,7 @@ impl EmbeddingGemma {
         // Initialize or reuse global ONNX environment
         let env = get_or_init_env()?;
 
-        // Load main model with PreferCPU policy to avoid CoreML empty tensor issues on macOS
+        // 故意指定 PreferCPU：避免在 macOS 上自動挑到 CoreML EP 時，因空張量 (0, 512) 導致推論失敗。
         let session = Session::builder(env)
             .map_err(|e| anyhow!("Failed to create SessionBuilder: {e}"))?
             .with_auto_device(AutoDevicePolicy::PreferCPU)
@@ -149,6 +193,7 @@ impl EmbeddingGemma {
             .commit_from_file(model_path)
             .map_err(|e| anyhow!("Failed to load ONNX model: {e}"))?;
 
+        // 視覺／音訊編碼器載入失敗時只印警告並降級為 None，不影響純文字推論。
         let vision_encoder = match vision_path {
             Some(p) if p.exists() => {
                 match VisionEncoder::new(&p, env) {
@@ -184,17 +229,17 @@ impl EmbeddingGemma {
         })
     }
 
-    /// Check if vision encoder is loaded
+    /// 檢查視覺編碼器是否已載入。
     pub fn has_vision(&self) -> bool {
         self.vision_encoder.is_some()
     }
 
-    /// Check if audio encoder is loaded
+    /// 檢查音訊編碼器是否已載入。
     pub fn has_audio(&self) -> bool {
         self.audio_encoder.is_some()
     }
 
-    /// Set maximum sequence length (up to 8192)
+    /// 動態調整最大輸入 token 長度（上限 8,192）。
     pub fn set_max_length(&mut self, max_length: usize) -> Result<()> {
         self.max_length = max_length;
         self.tokenizer
@@ -206,7 +251,7 @@ impl EmbeddingGemma {
         Ok(())
     }
 
-    /// Encode a single text string
+    /// 編碼單筆文字（自動套用 `TaskType` 前綴，並可選用 MRL 截斷維度）。
     pub fn encode(
         &mut self,
         text: &str,
@@ -221,7 +266,7 @@ impl EmbeddingGemma {
             .ok_or_else(|| anyhow!("No embedding produced"))
     }
 
-    /// Encode a document with a clean title (not polluted with chunk IDs)
+    /// 以官方文件格式 `title: {title|none} | text: {body}` 編碼單篇文件（避免 chunk ID 污染標題）。
     pub fn encode_document(
         &mut self,
         title: Option<&str>,
@@ -236,7 +281,7 @@ impl EmbeddingGemma {
             .ok_or_else(|| anyhow!("No embedding produced"))
     }
 
-    /// Encode a batch of texts with the same task
+    /// 批次編碼多筆套用相同 `TaskType` 的文字（可大幅提升大量文件索引的吞吐量）。
     pub fn encode_batch(
         &mut self,
         texts: &[&str],
@@ -248,7 +293,7 @@ impl EmbeddingGemma {
         self.encode_raw_batch(&str_refs, dimension)
     }
 
-    /// Encode an image file into the shared 768d vector space
+    /// 將圖片編碼至共享的 768 維語意向量空間（可附帶輔助文字提示）。
     pub fn encode_image<P: AsRef<Path>>(
         &mut self,
         image_path: P,
@@ -264,12 +309,11 @@ impl EmbeddingGemma {
         self.run_media(Media::Image, image_features, num_soft_tokens, prompt, dimension)
     }
 
-    /// Encode an audio file into the shared 768d vector space.
+    /// 將音訊檔編碼至共享的 768 維語意向量空間。
     ///
-    /// Clips up to ~11 s are embedded directly. Longer recordings are split into
-    /// overlapping segments (see [`encode_audio_segments`](Self::encode_audio_segments))
-    /// and the result is the L2-normalized mean of the segment embeddings, which suits
-    /// a query vector. For indexing, prefer one document per segment.
+    /// 約 11 秒以內的短音訊直接單次編碼；超過上限的長錄音會切成重疊片段
+    /// （見 [`encode_audio_segments`](Self::encode_audio_segments)），再對各片段向量取平均並 L2 正規化，
+    /// 適合作為「以聲搜文／聲」的查詢向量；建立索引時則建議改用分段各自建檔。
     pub fn encode_audio<P: AsRef<Path>>(
         &mut self,
         audio_path: P,
@@ -291,7 +335,7 @@ impl EmbeddingGemma {
         truncate_and_normalize(&mean, dimension.unwrap_or(BASE_EMBEDDING_DIM))
     }
 
-    /// Encode raw 16 kHz mono samples (at most [`audio::MAX_AUDIO_SAMPLES`]) into one embedding.
+    /// 將已取樣為 16 kHz 單聲道的 PCM 樣本（不得超過 [`audio::MAX_AUDIO_SAMPLES`]）編碼成單一向量。
     pub fn encode_audio_samples(
         &mut self,
         samples: &[f32],
@@ -307,8 +351,7 @@ impl EmbeddingGemma {
         self.run_media(Media::Audio, audio_features, num_soft_tokens, prompt, dimension)
     }
 
-    /// Load an audio file of any length and embed it as overlapping ~10 s segments
-    /// (1 s overlap). Short clips yield a single segment.
+    /// 載入任意長度的音訊檔並切分為約 10 秒（重疊 1 秒）的片段分別編碼；短音訊只會產生 1 個片段。
     pub fn encode_audio_segments<P: AsRef<Path>>(
         &mut self,
         audio_path: P,
@@ -319,7 +362,7 @@ impl EmbeddingGemma {
         self.encode_audio_sample_segments(&samples, prompt, dimension)
     }
 
-    /// Segment-wise embedding of in-memory 16 kHz mono samples.
+    /// 對記憶體內的 16 kHz 單聲道音訊進行滑動視窗分段編碼。
     pub fn encode_audio_sample_segments(
         &mut self,
         samples: &[f32],
@@ -344,8 +387,9 @@ impl EmbeddingGemma {
             .collect()
     }
 
-    /// Run the main model on one image or audio item:
-    /// `[BOS, BOI|BOA, IMAGE|AUDIO × n, EOI|EOA, prompt tokens..., EOS]`.
+    /// 執行單筆多模態（圖片或音訊）推論：
+    /// 組裝 token 序列 `[BOS, BOI|BOA, IMAGE|AUDIO × num_soft_tokens, EOI|EOA, prompt tokens..., EOS]`，
+    /// 再把編碼器輸出的 soft-token 特徵放入對應欄位送進主模型（其餘模態填 `(0, 512)` 空張量）。
     fn run_media(
         &mut self,
         media: Media,
@@ -402,7 +446,7 @@ impl EmbeddingGemma {
         }
     }
 
-    /// Low-level batch encoding on pre-formatted text strings
+    /// 底層純文字批次推論（輸入字串須已於上層組好官方前綴）。
     fn encode_raw_batch(
         &mut self,
         texts: &[&str],
@@ -412,13 +456,14 @@ impl EmbeddingGemma {
             return Ok(Vec::new());
         }
 
-        // Configure padding without cloning entire tokenizer
+        // 動態設定同批補齊至最長序列（避免整個 tokenizer 被複製，亦保留前面設定的 truncation 上限）。
         self.tokenizer
             .with_padding(Some(PaddingParams {
                 strategy: tokenizers::PaddingStrategy::BatchLongest,
                 ..Default::default()
             }));
 
+        // `add_special_tokens = true` 會自動加上 Gemma 的 BOS/EOS。
         let encodings = self
             .tokenizer
             .encode_batch(texts.to_vec(), true)
@@ -441,6 +486,7 @@ impl EmbeddingGemma {
 
         let input_ids = Array2::from_shape_vec((batch_size, seq_len), input_ids_vec)?;
         let attention_mask = Array2::from_shape_vec((batch_size, seq_len), attention_mask_vec)?;
+        // 純文字推論時，圖片／影片／音訊特徵欄位均需傳入 (0, 512) 空張量以符合 ONNX 計算圖簽名。
         let empty_features = Array2::<f32>::zeros((0, 512));
 
         let in_ids = Value::from_array(input_ids)?;
@@ -457,6 +503,7 @@ impl EmbeddingGemma {
             "audio_features" => aud_f,
         ])?;
 
+        // 取出主模型已做過 pooling 與正規化的句向量輸出，依 batch stride (768) 切回各筆向量。
         let emb_ref = outputs
             .get("sentence_embedding")
             .ok_or_else(|| anyhow!("Output 'sentence_embedding' not found in session"))?;
@@ -484,7 +531,9 @@ impl EmbeddingGemma {
     }
 }
 
-/// Truncates an embedding vector to a target Matryoshka dimension and applies L2 re-normalization.
+/// Matryoshka Representation Learning (MRL)：將 768 維向量截斷至前 `target_dim` 維後重新進行 L2 正規化。
+///
+/// 截斷後的向量不再是單位向量，必須重新 L2 normalize，餘弦相似度與內積才會準確。
 pub fn truncate_and_normalize(vector: &[f32], target_dim: usize) -> Result<Vec<f32>> {
     if target_dim == 0 || target_dim > vector.len() {
         return Err(anyhow!(
@@ -501,7 +550,7 @@ pub fn truncate_and_normalize(vector: &[f32], target_dim: usize) -> Result<Vec<f
     Ok(truncated.iter().map(|&x| x / norm).collect())
 }
 
-/// Computes the cosine similarity between two vectors.
+/// 計算兩個同維度向量的餘弦相似度（範圍 -1.0 ~ 1.0）。
 pub fn cosine_similarity(a: &[f32], b: &[f32]) -> Result<f32> {
     if a.len() != b.len() {
         return Err(anyhow!(
