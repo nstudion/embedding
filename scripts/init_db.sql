@@ -33,6 +33,14 @@
   DO $$ BEGIN RAISE EXCEPTION 'missing required variable egm_password'; END $$;
 \endif
 
+-- An empty password would make ALTER ROLE below clear the existing one (e.g. an unset shell variable).
+SELECT :'egm_password' = '' AS egm_password_empty
+\gset
+\if :egm_password_empty
+  \echo ERROR: egm_password must not be empty.
+  DO $$ BEGIN RAISE EXCEPTION 'egm_password must not be empty'; END $$;
+\endif
+
 -- 1. Create least-privilege login role (idempotent) and sync password on re-run
 SELECT format('CREATE ROLE %I LOGIN PASSWORD %L', :'egm_user', :'egm_password')
 WHERE NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = :'egm_user')
