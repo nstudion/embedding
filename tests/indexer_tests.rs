@@ -401,6 +401,62 @@ fn test_oversized_media_preserves_existing_index() {
 }
 
 #[test]
+fn test_text_grown_past_limit_preserves_existing_index() {
+    use embedding_gemma_2::indexer::{scan_dir_checked, sync_sources_checked};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let note = tmp.path().join("note.md");
+    let mut store = VectorStore::new(2);
+    let mut sync = |max_text_bytes| {
+        let scan = scan_dir_checked(tmp.path(), max_text_bytes).unwrap();
+        let report = sync_sources_checked(
+            &mut store,
+            &scan.root,
+            &scan.files,
+            &scan.unreadable,
+            &scan.skipped,
+            |f| {
+                Ok(Embedded::Docs(vec![Document {
+                    id: f.key(),
+                    title: None,
+                    content: fs::read_to_string(&f.path).unwrap(),
+                    embedding: vec![1.0, 0.0],
+                    metadata: HashMap::new(),
+                }]))
+            },
+            |_, _| {},
+        )
+        .unwrap();
+        let contents: Vec<String> = store.documents.iter().map(|d| d.content.clone()).collect();
+        (report, contents)
+    };
+
+    // Exactly at the limit is still indexed.
+    fs::write(&note, "x".repeat(10)).unwrap();
+    let (report, _) = sync(10);
+    assert_eq!(report.added, 1);
+
+    // One byte over: keep the old document and say why the file was skipped.
+    fs::write(&note, "y".repeat(11)).unwrap();
+    let (report, contents) = sync(10);
+    assert_eq!(report.removed, 0);
+    assert_eq!(report.skipped.len(), 1);
+    assert!(report.skipped[0].1.contains("text exceeds size limit"));
+    assert_eq!(contents, vec!["x".repeat(10)]);
+
+    // Raising the limit picks up the new content.
+    let (report, contents) = sync(11);
+    assert_eq!(report.updated, 1);
+    assert_eq!(contents, vec!["y".repeat(11)]);
+
+    // A file that is really gone is still removed.
+    fs::remove_file(&note).unwrap();
+    let (report, contents) = sync(11);
+    assert_eq!(report.removed, 1);
+    assert!(contents.is_empty());
+}
+
+#[test]
 fn test_indexer_version_bumped_invalidates_v1_fingerprints() {
     use embedding_gemma_2::indexer::INDEXER_VERSION;
 

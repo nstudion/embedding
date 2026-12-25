@@ -125,7 +125,7 @@ enum Commands {
         #[arg(long, default_value_t = 16)]
         batch_size: usize,
 
-        /// Maximum text file size to index in bytes (default 200KB); images and audio are not limited
+        /// Maximum text file size to index in bytes (default 200KB); larger files are skipped and keep their old index entries
         #[arg(long, default_value_t = 204800)]
         max_file_size: u64,
 
@@ -273,7 +273,7 @@ struct ServiceArgs {
     #[arg(long, default_value_t = 16)]
     batch_size: usize,
 
-    /// Maximum text file size to index in bytes; images and audio are not limited
+    /// Maximum text file size to index in bytes; larger files are skipped and keep their old index entries
     #[arg(long, default_value_t = 204800)]
     max_file_size: u64,
 

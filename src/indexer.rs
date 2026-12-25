@@ -121,7 +121,7 @@ pub enum FileOutcome {
     Failed,
 }
 
-/// 目錄掃描結果：包含可索引檔案清單、讀取失敗路徑與因超限略過的媒體檔（用於防止誤刪既有索引）。
+/// 目錄掃描結果：包含可索引檔案清單、讀取失敗路徑與因超限略過的檔案（用於防止誤刪既有索引）。
 #[derive(Debug, Clone)]
 pub struct ScanResult {
     pub root: PathBuf,
@@ -130,11 +130,11 @@ pub struct ScanResult {
     pub skipped: Vec<(PathBuf, String)>,
 }
 
-/// 規範化 `root` 路徑並遞迴列出可索引檔案（依檔名排序以確保重現性），同時記錄讀取失敗的子目錄或超限媒體檔。
+/// 規範化 `root` 路徑並遞迴列出可索引檔案（依檔名排序以確保重現性），同時記錄讀取失敗的子目錄或超限檔案。
 ///
 /// 隱藏檔／隱藏資料夾（`.` 開頭如 `.git`、`.obsidian`）會被跳過；
 /// 文字檔受 `max_text_bytes` 限制，圖片受 `MAX_IMAGE_FILE_BYTES`（50 MiB）限制，
-/// 音訊受 `MAX_AUDIO_FILE_BYTES`（100 MiB）限制（超限媒體會記入 `skipped` 並保留舊索引）。
+/// 音訊受 `MAX_AUDIO_FILE_BYTES`（100 MiB）限制（超限檔案會記入 `skipped` 並保留舊索引）。
 pub fn scan_dir_checked(root: &Path, max_text_bytes: u64) -> Result<ScanResult> {
     let root = root
         .canonicalize()
@@ -166,51 +166,28 @@ pub fn scan_dir_checked(root: &Path, max_text_bytes: u64) -> Result<ScanResult> 
             continue;
         };
         let ext = ext.to_ascii_lowercase();
-        let kind = if TEXT_EXTENSIONS.contains(&ext.as_str()) {
-            let small_enough = entry.metadata().is_ok_and(|m| m.len() <= max_text_bytes);
-            if !small_enough {
-                continue;
-            }
-            SourceKind::Text
+        let (kind, label, max_bytes) = if TEXT_EXTENSIONS.contains(&ext.as_str()) {
+            (SourceKind::Text, "text", max_text_bytes)
         } else if IMAGE_EXTENSIONS.contains(&ext.as_str()) {
-            match entry.metadata() {
-                Ok(m) if m.len() <= MAX_IMAGE_FILE_BYTES => SourceKind::Image,
-                Ok(m) => {
-                    skipped.push((
-                        path.to_path_buf(),
-                        format!(
-                            "image exceeds size limit ({} bytes > {MAX_IMAGE_FILE_BYTES} bytes)",
-                            m.len()
-                        ),
-                    ));
-                    continue;
-                }
-                Err(e) => {
-                    skipped.push((path.to_path_buf(), format!("cannot stat image: {e}")));
-                    continue;
-                }
-            }
+            (SourceKind::Image, "image", MAX_IMAGE_FILE_BYTES)
         } else if AUDIO_EXTENSIONS.contains(&ext.as_str()) {
-            match entry.metadata() {
-                Ok(m) if m.len() <= MAX_AUDIO_FILE_BYTES => SourceKind::Audio,
-                Ok(m) => {
-                    skipped.push((
-                        path.to_path_buf(),
-                        format!(
-                            "audio exceeds size limit ({} bytes > {MAX_AUDIO_FILE_BYTES} bytes)",
-                            m.len()
-                        ),
-                    ));
-                    continue;
-                }
-                Err(e) => {
-                    skipped.push((path.to_path_buf(), format!("cannot stat audio: {e}")));
-                    continue;
-                }
-            }
+            (SourceKind::Audio, "audio", MAX_AUDIO_FILE_BYTES)
         } else {
             continue;
         };
+        // 超限或無法 stat 的檔案必須記入 `skipped`；若直接略過，同步時會被當成已刪除而誤刪舊索引。
+        let skip_reason = match entry.metadata() {
+            Ok(m) if m.len() <= max_bytes => None,
+            Ok(m) => Some(format!(
+                "{label} exceeds size limit ({} bytes > {max_bytes} bytes)",
+                m.len()
+            )),
+            Err(e) => Some(format!("cannot stat {label}: {e}")),
+        };
+        if let Some(reason) = skip_reason {
+            skipped.push((path.to_path_buf(), reason));
+            continue;
+        }
         files.push(SourceFile {
             path: path.to_path_buf(),
             kind,
@@ -271,7 +248,7 @@ where
 
 /// 與 [`sync_sources`] 相同，但額外接受 `unreadable` 與 `skipped` 清單：
 /// - 位於 `unreadable` 路徑底下的既有索引會被保留並記入 `report.skipped`；
-/// - 位於 `skipped`（例如超過大小上限的媒體檔）的既有索引也會被保留並記入 `report.skipped`，不會被誤刪。
+/// - 位於 `skipped`（例如超過大小上限的檔案）的既有索引也會被保留並記入 `report.skipped`，不會被誤刪。
 pub fn sync_sources_checked<S, E, P>(
     store: &mut S,
     root: &Path,

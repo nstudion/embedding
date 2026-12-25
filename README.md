@@ -153,7 +153,7 @@ cargo run -- similarity "A continuous sine wave sound frequency tone" docs/test_
 
 ### 3. 目錄多模態索引 (`index`)
 
-掃描資料夾，自動將 `.md`、`.txt`、`.rs`、圖片（`.jpg`, `.png`, `.ppm`）與音訊（`.wav`、`.mp3`、`.m4a`、`.flac`、`.ogg` 等）編碼並建立統一索引庫。長錄音會依片段各自建檔（ID 形如 `memo.m4a#t=9.0,17.0`，metadata 含 `start_secs`/`end_secs`），搜尋結果可直接定位到錄音中的時間點；用長錄音當查詢時，則取各片段向量的平均。`--max-file-size` 只限制文字檔，圖片與音訊不受限：
+掃描資料夾，自動將 `.md`、`.txt`、`.rs`、圖片（`.jpg`, `.png`, `.ppm`）與音訊（`.wav`、`.mp3`、`.m4a`、`.flac`、`.ogg` 等）編碼並建立統一索引庫。長錄音會依片段各自建檔（ID 形如 `memo.m4a#t=9.0,17.0`，metadata 含 `start_secs`/`end_secs`），搜尋結果可直接定位到錄音中的時間點；用長錄音當查詢時，則取各片段向量的平均。`--max-file-size` 限制文字檔大小（預設 200 KB），圖片上限 50 MiB、音訊上限 100 MiB；超限的檔案會列為 skipped 並保留舊索引：
 
 ```bash
 cargo run --release -- index --dir docs --output vector_store.json
