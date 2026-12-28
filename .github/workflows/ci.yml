@@ -3,6 +3,7 @@ name: CI
 on:
   push:
     branches: [main]
+    tags: ["v[0-9]+.[0-9]+.[0-9]+"]
   pull_request:
     branches: [main]
 
@@ -12,31 +13,80 @@ permissions:
 jobs:
   test:
     runs-on: ubuntu-latest
+    # Same image as the Dockerfile builder: the prebuilt ONNX Runtime needs GCC 14's libstdc++.
+    container: public.ecr.aws/docker/library/rust:1.99-trixie
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+      - name: Install rustfmt and clippy
+        run: rustup component add rustfmt clippy
 
       - name: Cache Cargo artifacts
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@2201cc584a476d1b508be977bbe4b7d1c7a52e9c # v2.9.3
 
-      - name: Run unit tests (default features)
-        run: cargo test
+      - name: Check formatting
+        run: cargo fmt --check
 
-      - name: Run unit tests (no default features)
-        run: cargo test --no-default-features
+      - name: Clippy
+        run: cargo clippy --all-targets --locked -- -D warnings
+
+      # pgvector integration tests skip themselves when PGVECTOR_TEST_URL is unset.
+      - name: Run tests (default features)
+        run: cargo test --locked
+
+      - name: Run tests (no default features)
+        run: cargo test --locked --no-default-features
 
   secret-scan:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
+          persist-credentials: false
 
+      # The CLI, not gitleaks-action: the action needs a license key for organization repos.
       - name: Run Gitleaks
-        uses: gitleaks/gitleaks-action@v2
+        run: docker run --rm -v "$GITHUB_WORKSPACE:/repo:ro" ghcr.io/gitleaks/gitleaks:v8.30.1 git /repo --redact --no-banner
+
+  # Release tags only. AWS trusts this repository's v* tags through OIDC, so no AWS key is
+  # stored in GitHub. Requires the repository variable AWS_ROLE_ARN (an identifier, not a secret).
+  publish-ecr:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [test, secret-scan]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      AWS_REGION: ap-northeast-1
+      ECR_REPOSITORY: nstudion-platform/embedding-gemma-2
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Get short-lived AWS credentials
+        id: aws
+        uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
+        with:
+          role-to-assume: ${{ vars.AWS_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+          mask-aws-account-id: true
+
+      # `runtime` contains the binary only; mount the models at /models when deploying.
+      - name: Build and push image
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REGISTRY: ${{ steps.aws.outputs.aws-account-id }}.dkr.ecr.${{ env.AWS_REGION }}.amazonaws.com
+        run: |
+          set -euo pipefail
+          image="$REGISTRY/$ECR_REPOSITORY"
+          aws ecr get-login-password | docker login --username AWS --password-stdin "$REGISTRY"
+          docker build --target runtime -t "$image:$GITHUB_REF_NAME" -t "$image:latest" .
+          docker push "$image:$GITHUB_REF_NAME"
+          docker push "$image:latest"

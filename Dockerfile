@@ -15,7 +15,7 @@ ARG RUST_VERSION=1.99
 ARG DEBIAN_SUITE=trixie
 
 # --- build ------------------------------------------------------------------
-FROM rust:${RUST_VERSION}-${DEBIAN_SUITE} AS builder
+FROM public.ecr.aws/docker/library/rust:${RUST_VERSION}-${DEBIAN_SUITE} AS builder
 WORKDIR /src
 
 # Compile dependencies (and download ONNX Runtime) against stub sources first, so this
@@ -34,7 +34,7 @@ RUN touch src/main.rs src/lib.rs \
  && cp target/release/embedding-gemma-2 /usr/local/bin/embedding-gemma-2
 
 # --- models (only used by the `full` target) --------------------------------
-FROM debian:${DEBIAN_SUITE}-slim AS models
+FROM public.ecr.aws/docker/library/debian:${DEBIAN_SUITE}-slim AS models
 RUN apt-get update \
  && apt-get install -y --no-install-recommends ca-certificates curl \
  && rm -rf /var/lib/apt/lists/*
@@ -42,7 +42,7 @@ COPY scripts/download_models.sh /tmp/download_models.sh
 RUN MODELS_DIR=/models bash /tmp/download_models.sh
 
 # --- shared runtime base ----------------------------------------------------
-FROM debian:${DEBIAN_SUITE}-slim AS base
+FROM public.ecr.aws/docker/library/debian:${DEBIAN_SUITE}-slim AS base
 RUN apt-get update \
  && apt-get install -y --no-install-recommends ca-certificates libstdc++6 \
  && rm -rf /var/lib/apt/lists/* \
