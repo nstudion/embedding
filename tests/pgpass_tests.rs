@@ -70,7 +70,11 @@ fn test_conn_target_defaults() {
         (t.host.as_str(), t.port, t.database.as_str()),
         ("localhost", 5432, "egm")
     );
-    assert!(!t.user.is_empty());
+    // No user in the URL: falls back to the OS user, which containers may not set.
+    let os_user = std::env::var("USER")
+        .or_else(|_| std::env::var("USERNAME"))
+        .unwrap_or_default();
+    assert_eq!(t.user, os_user);
 
     let cfg: postgres::Config = "postgres://bob@db.example:6000/notes".parse().unwrap();
     assert_eq!(
