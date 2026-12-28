@@ -5,7 +5,7 @@ edition = "2024"
 description = "Multimodal EmbeddingGemma 2 (Text, Image, Audio) semantic embedding engine, hybrid RAG CLI, MCP server, and stateless REST API in Rust + ONNX Runtime"
 license = "MIT"
 readme = "README.md"
-repository = "https://github.com/nstudion/embedding-gemma-2"
+repository = "https://github.com/nstudion/embedding"
 keywords = ["embedding", "onnx", "multimodal", "mcp", "rag"]
 categories = ["command-line-utilities", "science"]
 
